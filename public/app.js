@@ -38,14 +38,16 @@ function fillForm(config) {
   $('src-ssl').checked = !!s.ssl;
   $('src-sasl-mechanism').value = (s.sasl && s.sasl.mechanism) || 'none';
   $('src-sasl-username').value = (s.sasl && s.sasl.username) || '';
-  $('src-sasl-password').value = (s.sasl && s.sasl.password) || '';
+  $('src-sasl-password').value = '';
+  $('src-sasl-password').placeholder = s.sasl && s.sasl.hasPassword ? '저장됨 (변경할 때만 입력)' : '';
 
   $('tgt-brokers').value = (t.brokers || []).join(',');
   $('tgt-topic').value = t.topic || '';
   $('tgt-ssl').checked = !!t.ssl;
   $('tgt-sasl-mechanism').value = (t.sasl && t.sasl.mechanism) || 'none';
   $('tgt-sasl-username').value = (t.sasl && t.sasl.username) || '';
-  $('tgt-sasl-password').value = (t.sasl && t.sasl.password) || '';
+  $('tgt-sasl-password').value = '';
+  $('tgt-sasl-password').placeholder = t.sasl && t.sasl.hasPassword ? '저장됨 (변경할 때만 입력)' : '';
 }
 
 function showMsg(text, isError) {
@@ -72,6 +74,7 @@ async function saveConfig() {
     showMsg('저장 실패: ' + data.error, true);
   } else {
     showMsg('설정이 저장되었습니다.', false);
+    fillForm(data.config);
   }
 }
 
@@ -88,6 +91,8 @@ async function stopBridge() {
   refreshStatus();
 }
 
+let lastShownError = null;
+
 async function refreshStatus() {
   const res = await fetch('/api/status');
   const data = await res.json();
@@ -100,9 +105,11 @@ async function refreshStatus() {
     `consumed: ${s.consumed || 0}  |  produced: ${s.produced || 0}  |  errors: ${s.errors || 0}` +
     (s.startedAt ? `  |  started: ${s.startedAt}` : '');
 
-  if (data.lastError) {
+  // Only pop the error once per distinct message instead of every poll.
+  if (data.lastError && data.lastError !== lastShownError) {
     showMsg('마지막 오류: ' + data.lastError, true);
   }
+  lastShownError = data.lastError;
 }
 
 function escapeHtml(str) {

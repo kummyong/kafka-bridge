@@ -37,6 +37,13 @@ function createConsumer() {
     run: jest.fn().mockImplementation(async ({ eachMessage }) => {
       consumer.eachMessage = eachMessage;
     }),
+    events: { CRASH: 'consumer.crash' },
+    listeners: {},
+    on: jest.fn((eventName, listener) => {
+      consumer.listeners[eventName] = listener;
+    }),
+    // Test helper: simulate kafkajs emitting an instrumentation event.
+    emit: (eventName, payload) => consumer.listeners[eventName]({ payload }),
   };
   consumerInstances.push(consumer);
   return consumer;

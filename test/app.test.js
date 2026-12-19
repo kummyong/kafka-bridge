@@ -3,7 +3,7 @@ const os = require('os');
 const path = require('path');
 const EventEmitter = require('events');
 const request = require('supertest');
-const { createApp, normalizeCluster } = require('../app');
+const { createApp, normalizeCluster, maskConfig } = require('../app');
 
 function makeFakeBridge(overrides = {}) {
   const bridge = new EventEmitter();
@@ -98,6 +98,72 @@ describe('createApp', () => {
     expect(getRes.body.source.topic).toBe('orders');
     expect(getRes.body.source.fromBeginning).toBe(true);
     expect(fs.existsSync(configPath)).toBe(true);
+  });
+
+  test('passwords are stored on disk but never returned by the API', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath });
+    const payload = {
+      source: { ...validPayload.source, sasl: { mechanism: 'plain', username: 'u', password: 'secret' } },
+      target: validPayload.target,
+    };
+
+    const postRes = await request(app).post('/api/config').send(payload);
+    expect(postRes.body.config.source.sasl).toEqual({
+      mechanism: 'plain',
+      username: 'u',
+      password: '',
+      hasPassword: true,
+    });
+    expect(postRes.body.config.target.sasl.hasPassword).toBe(false);
+
+    const getRes = await request(app).get('/api/config');
+    expect(JSON.stringify(getRes.body)).not.toContain('secret');
+    expect(getRes.body.source.sasl.hasPassword).toBe(true);
+
+    const onDisk = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    expect(onDisk.source.sasl.password).toBe('secret');
+  });
+
+  if (process.platform !== 'win32') {
+    test('config file is written with 0600 permissions', async () => {
+      const app = createApp({ bridge: makeFakeBridge(), configPath });
+      await request(app).post('/api/config').send(validPayload);
+      expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
+    });
+  }
+
+  test('saving with an empty password keeps the previously saved password', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath });
+    const withPw = {
+      source: { ...validPayload.source, sasl: { mechanism: 'plain', username: 'u', password: 'secret' } },
+      target: validPayload.target,
+    };
+    await request(app).post('/api/config').send(withPw);
+
+    const withoutPw = {
+      source: { ...validPayload.source, topic: 'orders2', sasl: { mechanism: 'plain', username: 'u', password: '' } },
+      target: validPayload.target,
+    };
+    await request(app).post('/api/config').send(withoutPw);
+
+    const onDisk = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    expect(onDisk.source.topic).toBe('orders2');
+    expect(onDisk.source.sasl.password).toBe('secret');
+  });
+
+  test('a new password replaces the saved one, and disabling SASL drops it', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath });
+    const sasl = (password, mechanism = 'plain') => ({
+      source: { ...validPayload.source, sasl: { mechanism, username: 'u', password } },
+      target: validPayload.target,
+    });
+
+    await request(app).post('/api/config').send(sasl('old'));
+    await request(app).post('/api/config').send(sasl('new'));
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf-8')).source.sasl.password).toBe('new');
+
+    await request(app).post('/api/config').send(sasl('', 'none'));
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf-8')).source.sasl.password).toBe('');
   });
 
   test('POST /api/start returns 400 when no config has been saved', async () => {
@@ -220,5 +286,51 @@ describe('normalizeCluster', () => {
   test('parses comma separated brokers and trims whitespace', () => {
     const result = normalizeCluster({ brokers: ' a:1 ,b:2,, c:3 ' });
     expect(result.brokers).toEqual(['a:1', 'b:2', 'c:3']);
+  });
+});
+
+describe('basic auth', () => {
+  const auth = { username: 'admin', password: 'pw' };
+  const basic = (u, p) => 'Basic ' + Buffer.from(`${u}:${p}`).toString('base64');
+  let configPath;
+
+  beforeEach(() => {
+    configPath = path.join(os.tmpdir(), `kafka-bridge-auth-${Date.now()}-${Math.random()}.json`);
+  });
+
+  test('rejects requests without credentials', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath, auth });
+    const res = await request(app).get('/api/status');
+    expect(res.status).toBe(401);
+    expect(res.headers['www-authenticate']).toMatch(/^Basic/);
+  });
+
+  test('rejects wrong credentials and malformed headers', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath, auth });
+    for (const header of [basic('admin', 'nope'), basic('other', 'pw'), 'Basic ' + Buffer.from('nocolon').toString('base64'), 'Bearer x']) {
+      const res = await request(app).get('/api/status').set('Authorization', header);
+      expect(res.status).toBe(401);
+    }
+  });
+
+  test('accepts correct credentials', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath, auth });
+    const res = await request(app).get('/api/status').set('Authorization', basic('admin', 'pw'));
+    expect(res.status).toBe(200);
+  });
+
+  test('auth is disabled when no credentials are configured', async () => {
+    const app = createApp({ bridge: makeFakeBridge(), configPath, auth: { username: '', password: '' } });
+    const res = await request(app).get('/api/status');
+    expect(res.status).toBe(200);
+  });
+});
+
+describe('maskConfig', () => {
+  test('tolerates clusters without sasl', () => {
+    expect(maskConfig({ source: { topic: 'a' }, target: undefined })).toEqual({
+      source: { topic: 'a' },
+      target: undefined,
+    });
   });
 });

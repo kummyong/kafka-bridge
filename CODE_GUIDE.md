@@ -123,27 +123,30 @@ class KafkaBridge extends EventEmitter {
 1. `config.source`/`config.target`으로 카프카 클라이언트 두 개를 만든다 (`buildKafkaConfig`가 brokers/ssl/sasl 옵션을 kafkajs가 이해하는 형태로 변환).
 2. **타겟(B) 쪽에 producer(메시지 보내는 역할)를 연결**한다.
 3. **소스(A) 쪽에 consumer(메시지 받는 역할)를 연결**하고 지정한 토픽을 구독한다.
-4. `consumer.run({ eachMessage: ... })`로 "메시지가 도착할 때마다 실행할 함수"를 등록한다. 이게 이 프로그램의 심장부:
+4. 컨슈머에 `CRASH` 이벤트 리스너를 단다(`handleCrash`). kafkajs가 컨슈머를 재시작하면 로그만 남기고, 재시작을 포기하면 상태를 `error`로 바꾸고 연결을 정리한다.
+5. `consumer.run({ eachMessage: ... })`로 "메시지가 도착할 때마다 실행할 함수"(`forwardMessage`)를 등록한다. 이게 이 프로그램의 심장부:
 
 ```js
-eachMessage: async ({ topic, partition, message }) => {
+async forwardMessage(targetTopic, { partition, message }) {
   this.stats.consumed += 1;
   try {
     await this.producer.send({
-      topic: target.topic,
+      topic: targetTopic,
       messages: [{ key: message.key, value: message.value, headers: message.headers }],
     });
     this.stats.produced += 1;   // 성공
   } catch (err) {
-    this.stats.errors += 1;     // 실패 (에러를 기록하고 다음 메시지는 계속 처리)
+    this.stats.errors += 1;     // 실패
+    throw err;                  // 다시 던져야 kafkajs가 이 오프셋을 커밋하지 않는다
   }
-  this.recordMessage(entry);    // 화면에 보여줄 최근 메시지 목록에 기록
 }
 ```
 
+**왜 에러를 다시 던지나?** kafkajs는 `eachMessage` 함수가 에러 없이 끝나면 "처리 완료"로 보고 오프셋을 커밋한다. 에러를 삼켜버리면 전송에 실패한 메시지도 커밋되어 영영 사라진다. 다시 던지면 kafkajs가 같은 메시지를 재시도하거나(재시작), 컨슈머를 멈춘다(`error` 상태). 어느 쪽이든 메시지가 조용히 유실되지는 않는다.
+
 메시지를 역직렬화(JSON 파싱 등)하지 않고 `key`/`value`/`headers`를 받은 그대로 전달한다 — 이게 어떤 포맷(JSON, Avro, 순수 바이트 등)이든 그대로 통과시킬 수 있는 이유.
 
-`stop()`은 반대로 consumer와 producer의 연결을 끊는다. 이미 끊긴 것(`null`)은 다시 끊으려 하지 않도록 `if (this.consumer)` 체크가 있다.
+`stop()`은 반대로 consumer와 producer의 연결을 끊는다(`disconnectClients`). 하나가 끊기다 실패해도 나머지는 계속 끊는다. `start()`가 아직 진행 중일 때 `stop()`이 호출되면, start가 끝나기를 기다렸다가 끊는다(그래서 "중지했는데 running이 되는" 문제가 없다).
 
 ### 3.2 `app.js` — API 서버 조립
 
@@ -153,8 +156,8 @@ eachMessage: async ({ topic, partition, message }) => {
 
 | 라우트 | 하는 일 |
 |---|---|
-| `GET /api/config` | 저장된 설정 파일(`config.json`)을 읽어서 반환 |
-| `POST /api/config` | 웹 화면에서 입력한 설정을 검증 후 저장 |
+| `GET /api/config` | 저장된 설정 파일(`config.json`)을 읽어서 반환 (비밀번호는 빼고 `hasPassword`만) |
+| `POST /api/config` | 웹 화면에서 입력한 설정을 검증 후 저장 (비밀번호 칸이 비어 있으면 기존 값 유지, 파일 권한 600) |
 | `POST /api/start` | 저장된 설정으로 `bridge.start()` 호출 |
 | `POST /api/stop` | `bridge.stop()` 호출 |
 | `GET /api/status` | 현재 상태/통계 반환 |
@@ -165,13 +168,12 @@ eachMessage: async ({ topic, partition, message }) => {
 
 ### 3.3 `server.js` — 진입점
 
-```js
-const bridge = new KafkaBridge();
-const app = createApp({ bridge, configPath: ..., staticDir: ... });
-app.listen(PORT, () => { console.log(...) });
-```
+진짜 `KafkaBridge`와 진짜 `config.json` 경로로 `app.js`의 `createApp`을 호출하고, 실제로 포트를 열어 서버를 띄운다. `npm start`가 실행하는 파일이 이것. 추가로 하는 일:
 
-진짜 `KafkaBridge`와 진짜 `config.json` 경로로 `app.js`의 `createApp`을 호출하고, 실제로 포트를 열어 서버를 띄운다. `npm start`가 실행하는 파일이 이것.
+- `HOST`(기본 `127.0.0.1`)에만 바인딩하고, `BRIDGE_USERNAME`/`BRIDGE_PASSWORD`가 있으면 `createApp`에 `auth`로 넘겨 Basic 인증을 켠다.
+- 브릿지 로그를 콘솔에도 출력한다(pm2 로그에서 볼 수 있게).
+- `BRIDGE_AUTO_START=true`면 기동 직후 저장된 설정으로 브릿지를 시작한다.
+- `SIGTERM`/`SIGINT`를 받으면 `bridge.stop()`으로 연결을 정상 종료한 뒤 종료한다.
 
 ### 3.4 `public/index.html` + `public/app.js` — 웹 화면
 

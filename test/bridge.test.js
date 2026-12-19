@@ -165,17 +165,20 @@ describe('KafkaBridge', () => {
     expect(entry.value.endsWith('…')).toBe(true);
   });
 
-  test('eachMessage records an "error" entry when forwarding fails', async () => {
+  test('eachMessage rethrows and records an "error" entry when forwarding fails', async () => {
     await bridge.start(baseConfig);
     const consumer = __consumerInstances[0];
     const producer = __producerInstances[0];
     producer.send.mockRejectedValueOnce(new Error('send failed'));
 
-    await consumer.eachMessage({
-      topic: 'orders',
-      partition: 1,
-      message: { offset: '4', key: Buffer.from('k'), value: Buffer.from('v'), headers: {} },
-    });
+    // The error must propagate so kafkajs does not commit the offset (no silent message loss).
+    await expect(
+      consumer.eachMessage({
+        topic: 'orders',
+        partition: 1,
+        message: { offset: '4', key: Buffer.from('k'), value: Buffer.from('v'), headers: {} },
+      })
+    ).rejects.toThrow('send failed');
 
     expect(bridge.stats.consumed).toBe(1);
     expect(bridge.stats.produced).toBe(0);
@@ -252,6 +255,83 @@ describe('KafkaBridge', () => {
     await bridge.stop();
 
     expect(bridge.lastError).toBe('disconnect fail');
+    expect(bridge.status).toBe('stopped');
+  });
+
+  test('stop() still disconnects the producer when consumer disconnect fails', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+    consumer.disconnect.mockRejectedValueOnce(new Error('disconnect fail'));
+
+    await bridge.stop();
+
+    expect(producer.disconnect).toHaveBeenCalledTimes(1);
+    expect(bridge.consumer).toBeNull();
+    expect(bridge.producer).toBeNull();
+  });
+
+  test('registers a CRASH listener on the consumer', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    expect(consumer.on).toHaveBeenCalledWith('consumer.crash', expect.any(Function));
+  });
+
+  test('a restartable consumer crash keeps the bridge running and records lastError', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+
+    consumer.emit('consumer.crash', { error: new Error('broker gone'), restart: true });
+
+    expect(bridge.status).toBe('running');
+    expect(bridge.lastError).toBe('broker gone');
+    expect(__producerInstances[0].disconnect).not.toHaveBeenCalled();
+  });
+
+  test('a non-restartable consumer crash moves the bridge to error and disconnects', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+
+    consumer.emit('consumer.crash', { error: new Error('fatal'), restart: false });
+    await new Promise((r) => setImmediate(r));
+
+    expect(bridge.status).toBe('error');
+    expect(bridge.lastError).toBe('fatal');
+    expect(producer.disconnect).toHaveBeenCalledTimes(1);
+
+    // stop() from the error state returns to stopped; start() is allowed again
+    await bridge.stop();
+    expect(bridge.status).toBe('stopped');
+    await bridge.start(baseConfig);
+    expect(bridge.status).toBe('running');
+  });
+
+  test('handles a crash payload whose error is not an Error instance', async () => {
+    await bridge.start(baseConfig);
+    __consumerInstances[0].emit('consumer.crash', { error: 'weird', restart: true });
+    expect(bridge.lastError).toBe('weird');
+  });
+
+  test('stop() called during start waits for start to finish, then stops', async () => {
+    const startPromise = bridge.start(baseConfig);
+    expect(bridge.status).toBe('starting');
+
+    await bridge.stop();
+    await startPromise;
+
+    expect(bridge.status).toBe('stopped');
+    expect(__consumerInstances[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(__producerInstances[0].disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('stop() called during a failing start leaves the bridge stopped', async () => {
+    __setNextConsumerConnectError(new Error('consumer conn fail'));
+    const startPromise = bridge.start(baseConfig);
+
+    await bridge.stop();
+    await expect(startPromise).rejects.toThrow('consumer conn fail');
+
     expect(bridge.status).toBe('stopped');
   });
 });

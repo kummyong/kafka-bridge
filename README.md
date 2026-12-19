@@ -26,12 +26,27 @@ npm start
 
 브라우저에서 `http://localhost:3000` 접속.
 
+### 환경변수
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `PORT` | `3000` | 웹 UI 포트 |
+| `HOST` | `127.0.0.1` | 바인딩 주소. 기본은 로컬에서만 접속 가능. 다른 PC에서 접속하려면 `0.0.0.0` (이 경우 아래 인증 설정 필수) |
+| `BRIDGE_USERNAME` / `BRIDGE_PASSWORD` | (없음) | 둘 다 설정하면 웹 UI/API 전체에 HTTP Basic 인증 적용 |
+| `BRIDGE_AUTO_START` | (없음) | `true`면 서버 기동 시 저장된 `config.json`으로 브릿지를 자동 시작 (pm2/systemd 재시작 후에도 자동 복구) |
+
+```bash
+HOST=0.0.0.0 BRIDGE_USERNAME=admin BRIDGE_PASSWORD='강한비밀번호' BRIDGE_AUTO_START=true npm start
+```
+
+`SIGTERM`/`SIGINT`를 받으면 컨슈머/프로듀서 연결을 정상 종료한 뒤 프로세스를 끝낸다(pm2/systemd 재시작 시 리밸런스 지연·중복 최소화).
+
 장시간 운영할 경우 터미널을 닫아도 죽지 않도록 `pm2`나 `systemd` 서비스로 데몬화 권장:
 
 ```bash
 # pm2 예시
 npm install -g pm2
-pm2 start server.js --name kafka-bridge
+BRIDGE_AUTO_START=true pm2 start server.js --name kafka-bridge
 pm2 save
 ```
 
@@ -77,5 +92,9 @@ node continuous-producer.js
 
 - **메시지 처리 방식**: 페이로드를 역직렬화하지 않고 key/value/headers를 바이트 그대로 전달(pass-through). Java 직렬화, Spring Kafka `JsonSerializer`(`__TypeId__` 헤더 포함) 등 대부분의 포맷은 그대로 통과한다. 단, Avro/Protobuf + Schema Registry를 쓰고 A/B가 서로 다른 레지스트리를 쓰는 경우에는 스키마 ID가 안 맞을 수 있어 별도 변환 로직이 필요하다.
 - **처리량**: 현재는 메시지 1건마다 `producer.send`를 기다리는 구조라 초당 수십~백 건대 트래픽에는 무리 없지만, 순간적으로 트래픽이 크게 몰리는 경우(예: 초당 수천 건)에는 `eachBatch` 기반 배치 처리로 전환하는 것을 고려해야 한다.
-- **보안**: `config.json`에 SASL 비밀번호가 평문으로 저장된다. 운영 환경에 배포할 경우 `chmod 600 config.json`으로 권한을 제한하고, 필요하면 별도 시크릿 관리로 전환할 것.
-- **오프셋 커밋**: kafkajs 기본 auto-commit 정책을 따르며, 타겟으로의 전송이 성공한 뒤에만 다음 메시지로 넘어가므로 at-least-once로 동작한다(전송 중 프로세스가 죽으면 재시작 시 일부 메시지가 중복 전달될 수 있음).
+- **보안**: 웹 UI는 기본적으로 `127.0.0.1`에만 열린다. 외부에 열 때는 반드시 `BRIDGE_USERNAME`/`BRIDGE_PASSWORD`로 인증을 켤 것(HTTPS가 필요하면 nginx 등 리버스 프록시 뒤에 둘 것). SASL 비밀번호는 `config.json`에 평문으로 저장되지만 파일 권한은 자동으로 `600`으로 설정되며, API(`GET /api/config`)는 비밀번호를 절대 응답하지 않는다(`hasPassword` 플래그만 반환). 화면에서 비밀번호 칸을 비워두고 저장하면 기존 비밀번호가 유지된다.
+- **오프셋 커밋 / 전달 보장**: 타겟 전송이 실패하면 해당 메시지의 오프셋을 커밋하지 않는다(at-least-once). 따라서 실패한 메시지를 건너뛰지 않는다.
+  - 타겟 클러스터 일시 장애 같은 **재시도 가능한 오류**: 컨슈머가 자동 재시작되어 같은 메시지부터 다시 전달한다(상태는 `running` 유지, 로그에 기록). 이 경우 재시도된 메시지만큼 `consumed`가 `produced`보다 커질 수 있다.
+  - 메시지 크기 초과·권한 오류 같은 **재시도 불가능한 오류**: 브릿지가 `error` 상태로 멈춘다. 원인을 해결한 뒤 다시 시작하면 실패한 메시지부터 이어서 처리한다.
+  - 전송 중 프로세스가 죽으면 재시작 시 일부 메시지가 중복 전달될 수 있다.
+- **원본과의 차이**: 메시지 timestamp는 넘기지 않으므로 타겟에서는 전송 시각이 새로 찍힌다. 타겟 파티션은 key 해시로 다시 정해지므로, 파티션 수가 다르거나 key가 없는 메시지는 원본 파티션 배치가 유지되지 않는다.

@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const fs = require('fs');
 
@@ -22,7 +23,54 @@ function normalizeCluster(raw) {
   };
 }
 
-function createApp({ bridge, configPath, staticDir }) {
+// Never send stored passwords back to the browser.
+function maskCluster(cluster) {
+  if (!cluster || !cluster.sasl) return cluster;
+  const { password, ...sasl } = cluster.sasl;
+  return { ...cluster, sasl: { ...sasl, password: '', hasPassword: !!password } };
+}
+
+function maskConfig(config) {
+  return { source: maskCluster(config.source), target: maskCluster(config.target) };
+}
+
+// An empty password field means "keep the saved one" as long as SASL stays enabled.
+function keepSavedPassword(next, prev) {
+  if (
+    prev &&
+    prev.sasl &&
+    prev.sasl.password &&
+    !next.sasl.password &&
+    next.sasl.mechanism !== 'none'
+  ) {
+    next.sasl.password = prev.sasl.password;
+  }
+  return next;
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function basicAuth({ username, password }) {
+  return (req, res, next) => {
+    const header = req.headers.authorization || '';
+    const [scheme, encoded] = header.split(' ');
+    if (scheme === 'Basic' && encoded) {
+      const decoded = Buffer.from(encoded, 'base64').toString('utf-8');
+      const idx = decoded.indexOf(':');
+      if (idx >= 0 && safeEqual(decoded.slice(0, idx), username) && safeEqual(decoded.slice(idx + 1), password)) {
+        return next();
+      }
+    }
+    res.set('WWW-Authenticate', 'Basic realm="kafka-bridge", charset="UTF-8"');
+    return res.status(401).json({ error: 'Authentication required' });
+  };
+}
+
+function createApp({ bridge, configPath, staticDir, auth }) {
   const app = express();
   const logs = [];
 
@@ -31,6 +79,9 @@ function createApp({ bridge, configPath, staticDir }) {
     if (logs.length > MAX_LOGS) logs.shift();
   });
 
+  if (auth && auth.username && auth.password) {
+    app.use(basicAuth(auth));
+  }
   app.use(express.json());
   if (staticDir) {
     app.use(express.static(staticDir));
@@ -46,12 +97,17 @@ function createApp({ bridge, configPath, staticDir }) {
   }
 
   function saveConfig(config) {
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    try {
+      fs.chmodSync(configPath, 0o600);
+    } catch {
+      // Not supported on every platform (e.g. some Windows filesystems); best effort only.
+    }
   }
 
   app.get('/api/config', (req, res) => {
     const config = loadConfig();
-    res.json(config || { source: {}, target: {} });
+    res.json(config ? maskConfig(config) : { source: {}, target: {} });
   });
 
   app.post('/api/config', (req, res) => {
@@ -59,9 +115,10 @@ function createApp({ bridge, configPath, staticDir }) {
     if (!source || !target) {
       return res.status(400).json({ error: 'source and target are required' });
     }
+    const prev = loadConfig() || {};
     const config = {
-      source: normalizeCluster(source),
-      target: normalizeCluster(target),
+      source: keepSavedPassword(normalizeCluster(source), prev.source),
+      target: keepSavedPassword(normalizeCluster(target), prev.target),
     };
     if (config.source.brokers.length === 0 || !config.source.topic) {
       return res.status(400).json({ error: 'Source brokers and topic are required' });
@@ -70,7 +127,7 @@ function createApp({ bridge, configPath, staticDir }) {
       return res.status(400).json({ error: 'Target brokers and topic are required' });
     }
     saveConfig(config);
-    res.json({ ok: true, config });
+    res.json({ ok: true, config: maskConfig(config) });
   });
 
   app.post('/api/start', async (req, res) => {
@@ -106,4 +163,4 @@ function createApp({ bridge, configPath, staticDir }) {
   return app;
 }
 
-module.exports = { createApp, normalizeCluster };
+module.exports = { createApp, normalizeCluster, maskConfig };
