@@ -5,6 +5,8 @@ const {
   __producerInstances,
   __consumerInstances,
   __kafkaConstructorCalls,
+  __adminInstances,
+  __setTopicPartitions,
   __setNextProducerConnectError,
   __setNextConsumerConnectError,
   __reset,
@@ -106,88 +108,198 @@ describe('KafkaBridge', () => {
     await promise;
   });
 
-  test('eachMessage forwards the message and records a "forwarded" entry', async () => {
+  function deliver(consumer, partition, messages, { running = true, stale = false } = {}) {
+    const resolveOffset = jest.fn();
+    const heartbeat = jest.fn().mockResolvedValue(undefined);
+    const promise = consumer.eachBatch({
+      batch: { topic: 'orders', partition, messages },
+      resolveOffset,
+      heartbeat,
+      isRunning: () => running,
+      isStale: () => stale,
+    });
+    return { promise, resolveOffset, heartbeat };
+  }
+
+  const msg = (offset, key, value, extra = {}) => ({
+    offset: String(offset),
+    key: key === null ? null : Buffer.from(key),
+    value: Buffer.from(value),
+    headers: {},
+    timestamp: '1700000000000',
+    ...extra,
+  });
+
+  test('run() uses eachBatch with manual offset resolution', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    expect(consumer.run).toHaveBeenCalledWith({ eachBatchAutoResolve: false, eachBatch: expect.any(Function) });
+  });
+
+  test('eachBatch forwards a batch in one send, resolves the last offset and heartbeats', async () => {
     await bridge.start(baseConfig);
     const consumer = __consumerInstances[0];
     const producer = __producerInstances[0];
 
-    await consumer.eachMessage({
-      topic: 'orders',
-      partition: 0,
-      message: { offset: '1', key: Buffer.from('order-1'), value: Buffer.from('{"a":1}'), headers: {} },
-    });
+    const { promise, resolveOffset, heartbeat } = deliver(consumer, 0, [
+      msg(1, 'order-1', '{"a":1}'),
+      msg(2, 'order-2', '{"a":2}'),
+    ]);
+    await promise;
 
-    expect(bridge.stats.consumed).toBe(1);
-    expect(bridge.stats.produced).toBe(1);
-    expect(bridge.stats.errors).toBe(0);
+    expect(bridge.stats).toMatchObject({ consumed: 2, produced: 2, errors: 0 });
+    expect(producer.send).toHaveBeenCalledTimes(1);
     expect(producer.send).toHaveBeenCalledWith({
       topic: 'orders-mirror',
-      messages: [{ key: Buffer.from('order-1'), value: Buffer.from('{"a":1}'), headers: {} }],
+      messages: [
+        { key: Buffer.from('order-1'), value: Buffer.from('{"a":1}'), headers: {} },
+        { key: Buffer.from('order-2'), value: Buffer.from('{"a":2}'), headers: {} },
+      ],
     });
+    expect(resolveOffset).toHaveBeenCalledWith('2');
+    expect(heartbeat).toHaveBeenCalledTimes(1);
 
-    const [entry] = bridge.getRecentMessages();
-    expect(entry).toMatchObject({
+    const entries = bridge.getRecentMessages();
+    expect(entries).toHaveLength(2);
+    expect(entries[1]).toMatchObject({
       partition: 0,
-      offset: '1',
-      key: 'order-1',
-      value: '{"a":1}',
+      offset: '2',
+      key: 'order-2',
+      value: '{"a":2}',
       status: 'forwarded',
     });
   });
 
-  test('eachMessage handles a null key gracefully', async () => {
+  test('eachBatch splits large batches into chunks of 500 and resolves after each', async () => {
     await bridge.start(baseConfig);
     const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+    const messages = Array.from({ length: 1200 }, (_, i) => msg(i, `k${i}`, `v${i}`));
 
-    await consumer.eachMessage({
-      topic: 'orders',
-      partition: 0,
-      message: { offset: '2', key: null, value: Buffer.from('v'), headers: {} },
-    });
+    const { promise, resolveOffset, heartbeat } = deliver(consumer, 0, messages);
+    await promise;
 
+    expect(producer.send.mock.calls.map(([arg]) => arg.messages.length)).toEqual([500, 500, 200]);
+    expect(resolveOffset.mock.calls.map(([o]) => o)).toEqual(['499', '999', '1199']);
+    expect(heartbeat).toHaveBeenCalledTimes(3);
+    expect(bridge.stats.produced).toBe(1200);
+    // previews are only kept for the newest 20
+    expect(bridge.getRecentMessages()).toHaveLength(20);
+    expect(bridge.getRecentMessages()[19].offset).toBe('1199');
+  });
+
+  test('eachBatch stops early when the consumer is no longer running or the batch is stale', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+
+    await deliver(consumer, 0, [msg(1, 'k', 'v')], { running: false }).promise;
+    await deliver(consumer, 0, [msg(2, 'k', 'v')], { stale: true }).promise;
+
+    expect(producer.send).not.toHaveBeenCalled();
+    expect(bridge.stats.consumed).toBe(0);
+  });
+
+  test('eachBatch handles a null key gracefully', async () => {
+    await bridge.start(baseConfig);
+    await deliver(__consumerInstances[0], 0, [msg(2, null, 'v')]).promise;
     const [entry] = bridge.getRecentMessages();
     expect(entry.key).toBeNull();
   });
 
-  test('eachMessage truncates long values in the preview', async () => {
+  test('eachBatch truncates long values in the preview', async () => {
     await bridge.start(baseConfig);
-    const consumer = __consumerInstances[0];
-    const longValue = 'x'.repeat(600);
-
-    await consumer.eachMessage({
-      topic: 'orders',
-      partition: 0,
-      message: { offset: '3', key: null, value: Buffer.from(longValue), headers: {} },
-    });
-
+    await deliver(__consumerInstances[0], 0, [msg(3, null, 'x'.repeat(600))]).promise;
     const [entry] = bridge.getRecentMessages();
     expect(entry.value.length).toBe(501); // 500 chars + ellipsis marker
     expect(entry.value.endsWith('…')).toBe(true);
   });
 
-  test('eachMessage rethrows and records an "error" entry when forwarding fails', async () => {
+  test('eachBatch rethrows without resolving offsets when forwarding fails', async () => {
     await bridge.start(baseConfig);
     const consumer = __consumerInstances[0];
     const producer = __producerInstances[0];
     producer.send.mockRejectedValueOnce(new Error('send failed'));
 
-    // The error must propagate so kafkajs does not commit the offset (no silent message loss).
-    await expect(
-      consumer.eachMessage({
-        topic: 'orders',
-        partition: 1,
-        message: { offset: '4', key: Buffer.from('k'), value: Buffer.from('v'), headers: {} },
-      })
-    ).rejects.toThrow('send failed');
+    const { promise, resolveOffset } = deliver(consumer, 1, [msg(4, 'k', 'v'), msg(5, 'k', 'v')]);
+    // The error must propagate so kafkajs does not commit the offsets (no silent message loss).
+    await expect(promise).rejects.toThrow('send failed');
 
-    expect(bridge.stats.consumed).toBe(1);
-    expect(bridge.stats.produced).toBe(0);
-    expect(bridge.stats.errors).toBe(1);
+    expect(resolveOffset).not.toHaveBeenCalled();
+    expect(bridge.stats).toMatchObject({ consumed: 2, produced: 0, errors: 2 });
     expect(bridge.lastError).toBe('send failed');
 
-    const [entry] = bridge.getRecentMessages();
-    expect(entry.status).toBe('error');
-    expect(entry.error).toBe('send failed');
+    const entries = bridge.getRecentMessages();
+    expect(entries.map((e) => e.status)).toEqual(['error', 'error']);
+    expect(entries[0].error).toBe('send failed');
+  });
+
+  test('a failure in a later chunk keeps the offsets of earlier chunks resolved', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+    producer.send.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('boom'));
+    const messages = Array.from({ length: 700 }, (_, i) => msg(i, 'k', 'v'));
+
+    const { promise, resolveOffset } = deliver(consumer, 0, messages);
+    await expect(promise).rejects.toThrow('boom');
+
+    expect(resolveOffset.mock.calls).toEqual([['499']]);
+    expect(bridge.stats).toMatchObject({ produced: 500, errors: 200 });
+  });
+
+  test('preserveTimestamp and preservePartition are applied to outgoing messages', async () => {
+    __setTopicPartitions('orders', 3);
+    __setTopicPartitions('orders-mirror', 3);
+    await bridge.start({
+      source: baseConfig.source,
+      target: { ...baseConfig.target, preserveTimestamp: true, preservePartition: true },
+    });
+
+    await deliver(__consumerInstances[0], 2, [msg(1, 'k', 'v', { timestamp: '1690000000000' })]).promise;
+
+    expect(__producerInstances[0].send.mock.calls[0][0].messages[0]).toEqual({
+      key: Buffer.from('k'),
+      value: Buffer.from('v'),
+      headers: {},
+      timestamp: '1690000000000',
+      partition: 2,
+    });
+  });
+
+  test('preservePartition checks partition counts and disconnects the admin clients', async () => {
+    __setTopicPartitions('orders', 3);
+    __setTopicPartitions('orders-mirror', 4);
+    await bridge.start({ source: baseConfig.source, target: { ...baseConfig.target, preservePartition: true } });
+
+    expect(bridge.status).toBe('running');
+    expect(__adminInstances).toHaveLength(2);
+    __adminInstances.forEach((admin) => {
+      expect(admin.fetchTopicMetadata).toHaveBeenCalledTimes(1);
+      expect(admin.disconnect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  test('preservePartition refuses to start when the target has fewer partitions', async () => {
+    __setTopicPartitions('orders', 6);
+    __setTopicPartitions('orders-mirror', 3);
+
+    await expect(
+      bridge.start({ source: baseConfig.source, target: { ...baseConfig.target, preservePartition: true } })
+    ).rejects.toThrow(/has 3 partition\(s\) but source topic "orders" has 6/);
+
+    expect(bridge.status).toBe('stopped');
+    expect(__consumerInstances).toHaveLength(0);
+    expect(__producerInstances[0].disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('without preserve options no admin calls are made and no partition/timestamp is set', async () => {
+    await bridge.start(baseConfig);
+    await deliver(__consumerInstances[0], 5, [msg(1, 'k', 'v')]).promise;
+    expect(__adminInstances).toHaveLength(0);
+    const [out] = __producerInstances[0].send.mock.calls[0][0].messages;
+    expect(out).not.toHaveProperty('partition');
+    expect(out).not.toHaveProperty('timestamp');
   });
 
   test('start() failure on producer.connect leaves the bridge stopped with lastError set', async () => {

@@ -3,6 +3,8 @@ const EventEmitter = require('events');
 
 const MAX_RECENT_MESSAGES = 20;
 const MAX_PREVIEW_LENGTH = 500;
+// Upper bound on messages per producer.send; offsets are resolved after each chunk.
+const MAX_SEND_BATCH = 500;
 
 function toPreview(buffer) {
   if (buffer === null || buffer === undefined) return null;
@@ -30,6 +32,24 @@ function buildKafkaConfig(clusterCfg) {
   }
 
   return kafkaConfig;
+}
+
+function toOutgoing(message, partition, target) {
+  const out = { key: message.key, value: message.value, headers: message.headers };
+  if (target.preserveTimestamp) out.timestamp = message.timestamp;
+  if (target.preservePartition) out.partition = partition;
+  return out;
+}
+
+async function countPartitions(kafka, topic) {
+  const admin = kafka.admin();
+  await admin.connect();
+  try {
+    const { topics } = await admin.fetchTopicMetadata({ topics: [topic] });
+    return topics[0].partitions.length;
+  } finally {
+    await admin.disconnect();
+  }
 }
 
 class KafkaBridge extends EventEmitter {
@@ -97,6 +117,10 @@ class KafkaBridge extends EventEmitter {
       await this.producer.connect();
       this.log(`Connected producer to target cluster (${target.brokers.join(', ')})`);
 
+      if (target.preservePartition) {
+        await this.checkPartitionCounts(sourceKafka, source.topic, targetKafka, target.topic);
+      }
+
       this.consumer = sourceKafka.consumer({ groupId: source.groupId || 'kafka-bridge-group' });
       this.consumer.on(this.consumer.events.CRASH, ({ payload }) => this.handleCrash(payload));
       await this.consumer.connect();
@@ -104,7 +128,8 @@ class KafkaBridge extends EventEmitter {
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
 
       await this.consumer.run({
-        eachMessage: (payload) => this.forwardMessage(target.topic, payload),
+        eachBatchAutoResolve: false,
+        eachBatch: (payload) => this.forwardBatch(target, payload),
       });
 
       if (this.stopRequested) {
@@ -125,40 +150,64 @@ class KafkaBridge extends EventEmitter {
     }
   }
 
-  async forwardMessage(targetTopic, { partition, message }) {
-    this.stats.consumed += 1;
-    const entry = {
-      timestamp: new Date().toISOString(),
-      partition,
-      offset: message.offset,
-      key: toPreview(message.key),
-      value: toPreview(message.value),
-      status: 'consumed',
-    };
-    try {
-      await this.producer.send({
-        topic: targetTopic,
-        messages: [
-          {
-            key: message.key,
-            value: message.value,
-            headers: message.headers,
-          },
-        ],
+  async checkPartitionCounts(sourceKafka, sourceTopic, targetKafka, targetTopic) {
+    const [sourceCount, targetCount] = await Promise.all([
+      countPartitions(sourceKafka, sourceTopic),
+      countPartitions(targetKafka, targetTopic),
+    ]);
+    if (targetCount < sourceCount) {
+      throw new Error(
+        `Target topic "${targetTopic}" has ${targetCount} partition(s) but source topic "${sourceTopic}" has ` +
+          `${sourceCount}; "preserve partition" needs at least as many partitions on the target`
+      );
+    }
+  }
+
+  async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
+    for (let i = 0; i < batch.messages.length; i += MAX_SEND_BATCH) {
+      if (!isRunning() || isStale()) return;
+      const chunk = batch.messages.slice(i, i + MAX_SEND_BATCH);
+      this.stats.consumed += chunk.length;
+
+      // Only the newest few are ever shown in the UI, so only build previews for those.
+      const entries = chunk.slice(-MAX_RECENT_MESSAGES).map((message) => ({
+        timestamp: new Date().toISOString(),
+        partition: batch.partition,
+        offset: message.offset,
+        key: toPreview(message.key),
+        value: toPreview(message.value),
+        status: 'consumed',
+      }));
+
+      try {
+        await this.producer.send({
+          topic: target.topic,
+          messages: chunk.map((message) => toOutgoing(message, batch.partition, target)),
+        });
+      } catch (err) {
+        this.stats.errors += chunk.length;
+        this.lastError = err.message;
+        entries.forEach((entry) => {
+          entry.status = 'error';
+          entry.error = err.message;
+          this.recordMessage(entry);
+        });
+        this.log(
+          `ERROR forwarding ${chunk.length} message(s) (partition ${batch.partition}, offsets ` +
+            `${chunk[0].offset}-${chunk[chunk.length - 1].offset}): ${err.message}`
+        );
+        // Re-throw so kafkajs does NOT commit these offsets. The messages will be retried
+        // (or the consumer will crash) instead of being silently dropped.
+        throw err;
+      }
+
+      this.stats.produced += chunk.length;
+      entries.forEach((entry) => {
+        entry.status = 'forwarded';
+        this.recordMessage(entry);
       });
-      this.stats.produced += 1;
-      entry.status = 'forwarded';
-      this.recordMessage(entry);
-    } catch (err) {
-      this.stats.errors += 1;
-      this.lastError = err.message;
-      entry.status = 'error';
-      entry.error = err.message;
-      this.recordMessage(entry);
-      this.log(`ERROR forwarding message (partition ${partition}, offset ${message.offset}): ${err.message}`);
-      // Re-throw so kafkajs does NOT commit this offset. The message will be retried
-      // (or the consumer will crash) instead of being silently dropped.
-      throw err;
+      resolveOffset(chunk[chunk.length - 1].offset);
+      await heartbeat();
     }
   }
 

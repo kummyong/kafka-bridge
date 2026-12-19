@@ -18,6 +18,8 @@ function readForm() {
       brokers: $('tgt-brokers').value,
       topic: $('tgt-topic').value,
       ssl: $('tgt-ssl').checked,
+      preserveTimestamp: $('tgt-preserve-timestamp').checked,
+      preservePartition: $('tgt-preserve-partition').checked,
       sasl: {
         mechanism: $('tgt-sasl-mechanism').value,
         username: $('tgt-sasl-username').value,
@@ -44,6 +46,8 @@ function fillForm(config) {
   $('tgt-brokers').value = (t.brokers || []).join(',');
   $('tgt-topic').value = t.topic || '';
   $('tgt-ssl').checked = !!t.ssl;
+  $('tgt-preserve-timestamp').checked = !!t.preserveTimestamp;
+  $('tgt-preserve-partition').checked = !!t.preservePartition;
   $('tgt-sasl-mechanism').value = (t.sasl && t.sasl.mechanism) || 'none';
   $('tgt-sasl-username').value = (t.sasl && t.sasl.username) || '';
   $('tgt-sasl-password').value = '';

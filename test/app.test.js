@@ -279,6 +279,8 @@ describe('normalizeCluster', () => {
       groupId: undefined,
       fromBeginning: false,
       ssl: false,
+      preserveTimestamp: false,
+      preservePartition: false,
       sasl: { mechanism: 'none', username: '', password: '' },
     });
   });

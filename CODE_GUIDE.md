@@ -124,25 +124,36 @@ class KafkaBridge extends EventEmitter {
 2. **타겟(B) 쪽에 producer(메시지 보내는 역할)를 연결**한다.
 3. **소스(A) 쪽에 consumer(메시지 받는 역할)를 연결**하고 지정한 토픽을 구독한다.
 4. 컨슈머에 `CRASH` 이벤트 리스너를 단다(`handleCrash`). kafkajs가 컨슈머를 재시작하면 로그만 남기고, 재시작을 포기하면 상태를 `error`로 바꾸고 연결을 정리한다.
-5. `consumer.run({ eachMessage: ... })`로 "메시지가 도착할 때마다 실행할 함수"(`forwardMessage`)를 등록한다. 이게 이 프로그램의 심장부:
+5. **원본 파티션 번호 유지** 옵션이 켜져 있으면, 시작 전에 `checkPartitionCounts`로 소스/타겟 토픽의 파티션 수를 비교한다(타겟이 적으면 시작 실패).
+6. `consumer.run({ eachBatch: ... })`로 "메시지 묶음이 도착할 때마다 실행할 함수"(`forwardBatch`)를 등록한다. 이게 이 프로그램의 심장부:
 
 ```js
-async forwardMessage(targetTopic, { partition, message }) {
-  this.stats.consumed += 1;
-  try {
-    await this.producer.send({
-      topic: targetTopic,
-      messages: [{ key: message.key, value: message.value, headers: message.headers }],
-    });
-    this.stats.produced += 1;   // 성공
-  } catch (err) {
-    this.stats.errors += 1;     // 실패
-    throw err;                  // 다시 던져야 kafkajs가 이 오프셋을 커밋하지 않는다
+async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
+  for (/* batch.messages를 최대 500건씩 잘라서 */) {
+    if (!isRunning() || isStale()) return;   // 중지·리밸런스 중이면 그만둔다
+    try {
+      await this.producer.send({
+        topic: target.topic,
+        messages: chunk.map((m) => toOutgoing(m, batch.partition, target)),
+      });
+    } catch (err) {
+      this.stats.errors += chunk.length;
+      throw err;                       // 다시 던져야 kafkajs가 이 오프셋들을 커밋하지 않는다
+    }
+    this.stats.produced += chunk.length;
+    resolveOffset(lastOffsetOfChunk);  // 여기까지는 처리 완료로 확정
+    await heartbeat();                 // 큰 배치 처리 중에도 그룹에서 쫓겨나지 않게
   }
 }
 ```
 
-**왜 에러를 다시 던지나?** kafkajs는 `eachMessage` 함수가 에러 없이 끝나면 "처리 완료"로 보고 오프셋을 커밋한다. 에러를 삼켜버리면 전송에 실패한 메시지도 커밋되어 영영 사라진다. 다시 던지면 kafkajs가 같은 메시지를 재시도하거나(재시작), 컨슈머를 멈춘다(`error` 상태). 어느 쪽이든 메시지가 조용히 유실되지는 않는다.
+**왜 메시지 1건씩이 아니라 묶음인가?** 메시지마다 `send`를 기다리면 브로커 왕복 시간만큼 매번 대기한다. 묶어서 보내면 왕복 1번에 수백 건을 보낼 수 있어 처리량이 크게 올라간다.
+
+**`eachBatchAutoResolve: false`의 의미:** kafkajs가 배치를 알아서 "처리 완료"로 표시하지 않고, 코드가 `resolveOffset`을 호출한 지점까지만 커밋하게 한다. 전송에 성공한 묶음까지만 확정되므로, 중간에 실패해도 앞부분은 다시 보내지 않고 실패한 묶음부터 재시도한다.
+
+**왜 에러를 다시 던지나?** 에러를 삼켜버리면 kafkajs가 배치를 처리 완료로 보고 넘어가서, 전송에 실패한 메시지가 영영 사라진다. 다시 던지면 kafkajs가 같은 메시지부터 재시도하거나(재시작), 컨슈머를 멈춘다(`error` 상태). 어느 쪽이든 메시지가 조용히 유실되지는 않는다.
+
+`toOutgoing`은 보낼 메시지를 만든다. 기본은 key/value/headers만 복사하고, Target 설정에서 옵션을 켜면 원본 `timestamp`와 `partition` 번호도 함께 넣는다.
 
 메시지를 역직렬화(JSON 파싱 등)하지 않고 `key`/`value`/`headers`를 받은 그대로 전달한다 — 이게 어떤 포맷(JSON, Avro, 순수 바이트 등)이든 그대로 통과시킬 수 있는 이유.
 
@@ -201,7 +212,7 @@ jest.mock('kafkajs'); // 이 줄이 있으면, 테스트 안에서 require('kafk
 
 가짜 `Kafka` 클래스는 실제로 네트워크에 연결하지 않고, `connect()`/`send()` 등을 호출하면 즉시 "성공했다"는 가짜 Promise를 돌려준다. 테스트에서는 이 가짜 producer/consumer를 붙잡아서:
 
-- `consumer.eachMessage(...)`를 테스트 코드가 직접 호출해서 "메시지가 도착한 상황"을 흉내내고
+- `consumer.eachBatch(...)`를 테스트 코드가 직접 호출해서 "메시지 묶음이 도착한 상황"을 흉내내고
 - `producer.send`가 호출됐는지, 어떤 인자로 호출됐는지 확인한다
 
 `test/app.test.js`는 `supertest`라는 라이브러리로 실제 포트를 열지 않고도 `GET /api/status` 같은 HTTP 요청을 코드로 직접 날려서 응답을 검증한다.
@@ -227,11 +238,11 @@ sequenceDiagram
     participant Bridge as bridge.js (consumer + producer)
     participant B as Cluster B (target topic)
 
-    A->>Bridge: 새 메시지 도착 (eachMessage 콜백 실행)
-    Bridge->>Bridge: stats.consumed += 1, 미리보기 생성
-    Bridge->>B: producer.send(같은 key/value/headers)
+    A->>Bridge: 메시지 묶음 도착 (eachBatch 콜백 실행)
+    Bridge->>Bridge: 최대 500건씩 잘라서 stats.consumed 증가, 미리보기 생성
+    Bridge->>B: producer.send(묶음 전체, 같은 key/value/headers)
     B-->>Bridge: 전송 성공/실패
-    Bridge->>Bridge: stats.produced 또는 stats.errors 갱신, recentMessages에 기록
+    Bridge->>Bridge: 성공이면 resolveOffset + heartbeat, 실패면 에러를 다시 던짐(커밋 안 됨)
 ```
 
 ### 웹 화면에서 설정을 바꾸는 흐름

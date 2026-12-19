@@ -37,6 +37,7 @@
   #msgTable td.status-forwarded { color: #16a34a; }
   #msgTable td.status-error { color: #dc2626; }
   #msgTable td.status-consumed { color: #854d0e; }
+  .hint { font-size: 11px; color: #888; margin: 2px 0 0 22px; }
   .msg { margin-top: 10px; font-size: 13px; }
   .msg.error { color: #dc2626; }
   .msg.ok { color: #16a34a; }
@@ -86,6 +87,16 @@
         <input type="checkbox" id="tgt-ssl" />
         <label style="margin:0">SSL 사용</label>
       </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="tgt-preserve-timestamp" />
+        <label style="margin:0" for="tgt-preserve-timestamp">원본 timestamp 유지</label>
+      </div>
+      <div class="hint">오래된 메시지를 옮기면 타겟 토픽의 보존 기간(retention)에 걸려 바로 삭제될 수 있습니다.</div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="tgt-preserve-partition" />
+        <label style="margin:0" for="tgt-preserve-partition">원본 파티션 번호 유지</label>
+      </div>
+      <div class="hint">타겟 토픽의 파티션 수가 소스 이상이어야 합니다(시작 시 확인).</div>
       <label>SASL Mechanism</label>
       <select id="tgt-sasl-mechanism">
         <option value="none">없음</option>

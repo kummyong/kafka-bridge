@@ -15,6 +15,8 @@ function normalizeCluster(raw) {
     groupId: raw.groupId || undefined,
     fromBeginning: !!raw.fromBeginning,
     ssl: !!raw.ssl,
+    preserveTimestamp: !!raw.preserveTimestamp,
+    preservePartition: !!raw.preservePartition,
     sasl: {
       mechanism: raw.sasl && raw.sasl.mechanism ? raw.sasl.mechanism : 'none',
       username: (raw.sasl && raw.sasl.username) || '',
