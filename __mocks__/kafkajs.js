@@ -4,6 +4,24 @@ const kafkaConstructorCalls = [];
 
 let nextProducerConnectError = null;
 let nextConsumerConnectError = null;
+// topic name -> partition count reported by admin.fetchTopicMetadata (default 1)
+const topicPartitions = {};
+const adminInstances = [];
+
+function createAdmin() {
+  const admin = {
+    connect: jest.fn().mockResolvedValue(undefined),
+    disconnect: jest.fn().mockResolvedValue(undefined),
+    fetchTopicMetadata: jest.fn(async ({ topics }) => ({
+      topics: topics.map((name) => ({
+        name,
+        partitions: Array.from({ length: topicPartitions[name] || 1 }, (_, i) => ({ partitionId: i })),
+      })),
+    })),
+  };
+  adminInstances.push(admin);
+  return admin;
+}
 
 function createProducer() {
   const producer = {
@@ -34,9 +52,16 @@ function createConsumer() {
     }),
     disconnect: jest.fn().mockResolvedValue(undefined),
     subscribe: jest.fn().mockResolvedValue(undefined),
-    run: jest.fn().mockImplementation(async ({ eachMessage }) => {
-      consumer.eachMessage = eachMessage;
+    run: jest.fn().mockImplementation(async ({ eachBatch }) => {
+      consumer.eachBatch = eachBatch;
     }),
+    events: { CRASH: 'consumer.crash' },
+    listeners: {},
+    on: jest.fn((eventName, listener) => {
+      consumer.listeners[eventName] = listener;
+    }),
+    // Test helper: simulate kafkajs emitting an instrumentation event.
+    emit: (eventName, payload) => consumer.listeners[eventName]({ payload }),
   };
   consumerInstances.push(consumer);
   return consumer;
@@ -55,6 +80,10 @@ class Kafka {
   consumer() {
     return createConsumer();
   }
+
+  admin() {
+    return createAdmin();
+  }
 }
 
 module.exports = {
@@ -63,6 +92,10 @@ module.exports = {
   __producerInstances: producerInstances,
   __consumerInstances: consumerInstances,
   __kafkaConstructorCalls: kafkaConstructorCalls,
+  __adminInstances: adminInstances,
+  __setTopicPartitions: (topic, count) => {
+    topicPartitions[topic] = count;
+  },
   __setNextProducerConnectError: (err) => {
     nextProducerConnectError = err;
   },
@@ -73,6 +106,8 @@ module.exports = {
     producerInstances.length = 0;
     consumerInstances.length = 0;
     kafkaConstructorCalls.length = 0;
+    adminInstances.length = 0;
+    Object.keys(topicPartitions).forEach((k) => delete topicPartitions[k]);
     nextProducerConnectError = null;
     nextConsumerConnectError = null;
   },
