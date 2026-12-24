@@ -7,11 +7,32 @@ let nextConsumerConnectError = null;
 // topic name -> partition count reported by admin.fetchTopicMetadata (default 1)
 const topicPartitions = {};
 const adminInstances = [];
+// topic name -> { partition: committedOffset }
+const committedOffsets = {};
 
 function createAdmin() {
   const admin = {
     connect: jest.fn().mockResolvedValue(undefined),
     disconnect: jest.fn().mockResolvedValue(undefined),
+    fetchTopicOffsets: jest.fn(async (topic) =>
+      Array.from({ length: topicPartitions[topic] || 1 }, (_, i) => ({
+        partition: i,
+        offset: String(100 + i),
+        high: String(100 + i),
+        low: String(i),
+      }))
+    ),
+    setOffsets: jest.fn().mockResolvedValue(undefined),
+    // committed offsets per partition; '-1' means none (override per test via __setCommittedOffsets)
+    fetchOffsets: jest.fn(async ({ topics }) =>
+      topics.map((topic) => ({
+        topic,
+        partitions: Array.from({ length: topicPartitions[topic] || 1 }, (_, i) => ({
+          partition: i,
+          offset: (committedOffsets[topic] && committedOffsets[topic][i]) || '-1',
+        })),
+      }))
+    ),
     fetchTopicMetadata: jest.fn(async ({ topics }) => ({
       topics: topics.map((name) => ({
         name,
@@ -93,6 +114,9 @@ module.exports = {
   __consumerInstances: consumerInstances,
   __kafkaConstructorCalls: kafkaConstructorCalls,
   __adminInstances: adminInstances,
+  __setCommittedOffsets: (topic, byPartition) => {
+    committedOffsets[topic] = byPartition;
+  },
   __setTopicPartitions: (topic, count) => {
     topicPartitions[topic] = count;
   },
@@ -108,6 +132,7 @@ module.exports = {
     kafkaConstructorCalls.length = 0;
     adminInstances.length = 0;
     Object.keys(topicPartitions).forEach((k) => delete topicPartitions[k]);
+    Object.keys(committedOffsets).forEach((k) => delete committedOffsets[k]);
     nextProducerConnectError = null;
     nextConsumerConnectError = null;
   },

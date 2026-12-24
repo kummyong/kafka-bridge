@@ -13,7 +13,7 @@ function normalizeCluster(raw) {
     clientId: raw.clientId || 'kafka-bridge',
     topic: raw.topic || '',
     groupId: raw.groupId || undefined,
-    fromBeginning: !!raw.fromBeginning,
+    startFrom: ['resume', 'latest', 'earliest'].includes(raw.startFrom) ? raw.startFrom : 'resume',
     ssl: !!raw.ssl,
     preserveTimestamp: !!raw.preserveTimestamp,
     preservePartition: !!raw.preservePartition,
@@ -138,7 +138,8 @@ function createApp({ bridge, configPath, staticDir, auth }) {
       return res.status(400).json({ error: 'No configuration saved yet' });
     }
     try {
-      await bridge.start(config);
+      // The chosen start position applies only to this explicit start, never to auto-start.
+      await bridge.start(config, { startFrom: (config.source && config.source.startFrom) || 'resume' });
       res.json({ ok: true, status: bridge.getStatus() });
     } catch (err) {
       res.status(500).json({ error: err.message });

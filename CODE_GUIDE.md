@@ -122,10 +122,14 @@ class KafkaBridge extends EventEmitter {
 
 1. `config.source`/`config.target`으로 카프카 클라이언트 두 개를 만든다 (`buildKafkaConfig`가 brokers/ssl/sasl 옵션을 kafkajs가 이해하는 형태로 변환).
 2. **타겟(B) 쪽에 producer(메시지 보내는 역할)를 연결**한다.
-3. **소스(A) 쪽에 consumer(메시지 받는 역할)를 연결**하고 지정한 토픽을 구독한다.
-4. 컨슈머에 `CRASH` 이벤트 리스너를 단다(`handleCrash`). kafkajs가 컨슈머를 재시작하면 로그만 남기고, 재시작을 포기하면 상태를 `error`로 바꾸고 연결을 정리한다.
-5. **원본 파티션 번호 유지** 옵션이 켜져 있으면, 시작 전에 `checkPartitionCounts`로 소스/타겟 토픽의 파티션 수를 비교한다(타겟이 적으면 시작 실패).
-6. `consumer.run({ eachBatch: ... })`로 "메시지 묶음이 도착할 때마다 실행할 함수"(`forwardBatch`)를 등록한다. 이게 이 프로그램의 심장부:
+3. **원본 파티션 번호 유지** 옵션이 켜져 있으면 `checkPartitionCounts`로 소스/타겟 토픽의 파티션 수를 비교한다(타겟이 적으면 시작 실패).
+4. **시작 위치를 준비한다** (`prepareGroupOffsets`). 컨슈머가 그룹에 들어가기 전에 kafkajs의 admin API로 그룹의 커밋 오프셋을 정리한다.
+   - `latest`/`earliest`: 모든 파티션을 토픽의 끝/처음으로 옮긴다.
+   - `resume`: 이미 커밋된 파티션은 그대로 둔다. 커밋 기록이 없는 파티션만 지금의 끝 위치로 커밋해 둔다. 이렇게 하지 않으면 kafkajs는 기록 없는 파티션을 나중에 재시작할 때 "그때의 최신"으로 처리해서, 멈춰 있던 동안 그 파티션에 쌓인 메시지를 건너뛴다.
+   - 시작 위치는 `bridge.start(config, { startFrom })`의 두 번째 인자로 받는다. `app.js`의 `/api/start`(시작 버튼)만 화면에서 고른 값을 넘기고, `server.js`의 자동 시작은 아무것도 넘기지 않아 항상 `resume`이다.
+5. **소스(A) 쪽에 consumer(메시지 받는 역할)를 연결**하고 지정한 토픽을 구독한다.
+6. 컨슈머에 `CRASH` 이벤트 리스너를 단다(`handleCrash`). kafkajs가 컨슈머를 재시작하면 로그만 남기고, 재시작을 포기하면 상태를 `error`로 바꾸고 연결을 정리한다.
+7. `consumer.run({ eachBatch: ... })`로 "메시지 묶음이 도착할 때마다 실행할 함수"(`forwardBatch`)를 등록한다. 이게 이 프로그램의 심장부:
 
 ```js
 async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
