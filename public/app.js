@@ -6,7 +6,7 @@ function readForm() {
       brokers: $('src-brokers').value,
       topic: $('src-topic').value,
       groupId: $('src-group').value,
-      fromBeginning: $('src-from-beginning').checked,
+      startFrom: $('src-start-from').value,
       ssl: $('src-ssl').checked,
       sasl: {
         mechanism: $('src-sasl-mechanism').value,
@@ -36,7 +36,7 @@ function fillForm(config) {
   $('src-brokers').value = (s.brokers || []).join(',');
   $('src-topic').value = s.topic || '';
   $('src-group').value = s.groupId || '';
-  $('src-from-beginning').checked = !!s.fromBeginning;
+  $('src-start-from').value = s.startFrom || 'resume';
   $('src-ssl').checked = !!s.ssl;
   $('src-sasl-mechanism').value = (s.sasl && s.sasl.mechanism) || 'none';
   $('src-sasl-username').value = (s.sasl && s.sasl.username) || '';

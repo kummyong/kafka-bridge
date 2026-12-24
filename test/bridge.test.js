@@ -7,6 +7,7 @@ const {
   __kafkaConstructorCalls,
   __adminInstances,
   __setTopicPartitions,
+  __setCommittedOffsets,
   __setNextProducerConnectError,
   __setNextConsumerConnectError,
   __reset,
@@ -68,13 +69,111 @@ describe('KafkaBridge', () => {
     expect(__kafkaConstructorCalls[1]).toMatchObject({ brokers: ['localhost:9093'] });
   });
 
-  test('start() defaults groupId and honors fromBeginning', async () => {
+  test('start() defaults groupId and, for a new group, pins every partition to latest', async () => {
+    __setTopicPartitions('orders', 2);
     await bridge.start({
-      source: { brokers: ['localhost:9092'], topic: 'orders', fromBeginning: true },
+      source: { brokers: ['localhost:9092'], topic: 'orders' },
       target: { brokers: ['localhost:9093'], topic: 'orders-mirror' },
     });
-    const consumer = __consumerInstances[0];
-    expect(consumer.subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: true });
+    const [admin] = __adminInstances;
+    expect(admin.fetchOffsets).toHaveBeenCalledWith({ groupId: 'kafka-bridge-group', topics: ['orders'] });
+    expect(admin.setOffsets).toHaveBeenCalledWith({
+      groupId: 'kafka-bridge-group',
+      topic: 'orders',
+      partitions: [
+        { partition: 0, offset: '100' },
+        { partition: 1, offset: '101' },
+      ],
+    });
+    expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: false });
+  });
+
+  test('resume pins only partitions that have no committed offset', async () => {
+    __setTopicPartitions('orders', 3);
+    __setCommittedOffsets('orders', { 0: '7', 2: '9' });
+    const logs = [];
+    bridge.on('log', (l) => logs.push(l));
+
+    await bridge.start(baseConfig);
+
+    expect(__adminInstances[0].setOffsets).toHaveBeenCalledWith({
+      groupId: 'g1',
+      topic: 'orders',
+      partitions: [{ partition: 1, offset: '101' }],
+    });
+    expect(logs.some((l) => l.includes('without a committed offset pinned to latest (p1=101)'))).toBe(true);
+  });
+
+  test('resume leaves offsets untouched when every partition has a committed offset', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '7', 1: '8' });
+    const logs = [];
+    bridge.on('log', (l) => logs.push(l));
+
+    await bridge.start(baseConfig);
+
+    const [admin] = __adminInstances;
+    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(admin.fetchTopicOffsets).not.toHaveBeenCalled();
+    expect(admin.disconnect).toHaveBeenCalledTimes(1);
+    expect(logs.some((l) => l.includes('resume from committed offsets of group "g1"'))).toBe(true);
+  });
+
+  test.each([
+    ['latest', ['100', '101']],
+    ['earliest', ['0', '1']],
+  ])('start({ startFrom: %s }) moves group offsets before consuming', async (startFrom, expected) => {
+    __setTopicPartitions('orders', 2);
+    const logs = [];
+    bridge.on('log', (l) => logs.push(l));
+
+    await bridge.start(baseConfig, { startFrom });
+
+    const [admin] = __adminInstances;
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledWith('orders');
+    expect(admin.setOffsets).toHaveBeenCalledWith({
+      groupId: 'g1',
+      topic: 'orders',
+      partitions: [
+        { partition: 0, offset: expected[0] },
+        { partition: 1, offset: expected[1] },
+      ],
+    });
+    expect(admin.disconnect).toHaveBeenCalledTimes(1);
+    // offsets are moved before the consumer joins the group
+    expect(admin.setOffsets.mock.invocationCallOrder[0]).toBeLessThan(
+      __consumerInstances[0].connect.mock.invocationCallOrder[0]
+    );
+    expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({
+      topic: 'orders',
+      fromBeginning: startFrom === 'earliest',
+    });
+    expect(logs.some((l) => l.includes(`moved group "g1" to ${startFrom} offsets (p0=${expected[0]}, p1=${expected[1]})`))).toBe(true);
+    expect(bridge.status).toBe('running');
+  });
+
+  test('start() fails cleanly when moving offsets fails (e.g. group still active)', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      a.setOffsets.mockRejectedValueOnce(new Error('The consumer group must have no running instances'));
+      return a;
+    };
+    try {
+      await expect(bridge.start(baseConfig, { startFrom: 'latest' })).rejects.toThrow(/no running instances/);
+    } finally {
+      Kafka.prototype.admin = origAdmin;
+    }
+    expect(bridge.status).toBe('stopped');
+    expect(__adminInstances[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(__consumerInstances).toHaveLength(0);
+    expect(__producerInstances[0].disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('start() rejects an unknown start position', async () => {
+    await expect(bridge.start(baseConfig, { startFrom: 'middle' })).rejects.toThrow(/Invalid start position/);
+    expect(bridge.status).toBe('stopped');
   });
 
   test('start() applies ssl and sasl options to the kafka config', async () => {
@@ -273,11 +372,9 @@ describe('KafkaBridge', () => {
     await bridge.start({ source: baseConfig.source, target: { ...baseConfig.target, preservePartition: true } });
 
     expect(bridge.status).toBe('running');
-    expect(__adminInstances).toHaveLength(2);
-    __adminInstances.forEach((admin) => {
-      expect(admin.fetchTopicMetadata).toHaveBeenCalledTimes(1);
-      expect(admin.disconnect).toHaveBeenCalledTimes(1);
-    });
+    const metadataAdmins = __adminInstances.filter((a) => a.fetchTopicMetadata.mock.calls.length > 0);
+    expect(metadataAdmins).toHaveLength(2);
+    __adminInstances.forEach((admin) => expect(admin.disconnect).toHaveBeenCalledTimes(1));
   });
 
   test('preservePartition refuses to start when the target has fewer partitions', async () => {
@@ -293,10 +390,10 @@ describe('KafkaBridge', () => {
     expect(__producerInstances[0].disconnect).toHaveBeenCalledTimes(1);
   });
 
-  test('without preserve options no admin calls are made and no partition/timestamp is set', async () => {
+  test('without preserve options no partition check is made and no partition/timestamp is set', async () => {
     await bridge.start(baseConfig);
     await deliver(__consumerInstances[0], 5, [msg(1, 'k', 'v')]).promise;
-    expect(__adminInstances).toHaveLength(0);
+    __adminInstances.forEach((admin) => expect(admin.fetchTopicMetadata).not.toHaveBeenCalled());
     const [out] = __producerInstances[0].send.mock.calls[0][0].messages;
     expect(out).not.toHaveProperty('partition');
     expect(out).not.toHaveProperty('timestamp');

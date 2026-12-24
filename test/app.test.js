@@ -81,7 +81,7 @@ describe('createApp', () => {
         brokers: ' localhost:9092 , localhost:9192 ',
         topic: 'orders',
         groupId: 'g1',
-        fromBeginning: true,
+        startFrom: 'latest',
         ssl: true,
         sasl: { mechanism: 'plain', username: 'u', password: 'p' },
       },
@@ -96,7 +96,7 @@ describe('createApp', () => {
 
     const getRes = await request(app).get('/api/config');
     expect(getRes.body.source.topic).toBe('orders');
-    expect(getRes.body.source.fromBeginning).toBe(true);
+    expect(getRes.body.source.startFrom).toBe('latest');
     expect(fs.existsSync(configPath)).toBe(true);
   });
 
@@ -181,8 +181,23 @@ describe('createApp', () => {
     const res = await request(app).post('/api/start');
 
     expect(res.status).toBe(200);
-    expect(bridge.start).toHaveBeenCalledWith(validPayload);
+    expect(bridge.start).toHaveBeenCalledWith(validPayload, { startFrom: 'resume' });
     expect(res.body.ok).toBe(true);
+  });
+
+  test('POST /api/start passes the saved start position to bridge.start', async () => {
+    fs.writeFileSync(configPath, JSON.stringify({ ...validPayload, source: { ...validPayload.source, startFrom: 'earliest' } }));
+    const bridge = makeFakeBridge();
+    const app = createApp({ bridge, configPath });
+
+    await request(app).post('/api/start');
+
+    expect(bridge.start).toHaveBeenCalledWith(expect.any(Object), { startFrom: 'earliest' });
+  });
+
+  test('normalizeCluster rejects unknown start positions', () => {
+    expect(normalizeCluster({ startFrom: 'earliest' }).startFrom).toBe('earliest');
+    expect(normalizeCluster({ startFrom: 'bogus' }).startFrom).toBe('resume');
   });
 
   test('POST /api/start returns 500 when bridge.start rejects', async () => {
@@ -277,7 +292,7 @@ describe('normalizeCluster', () => {
       clientId: 'kafka-bridge',
       topic: '',
       groupId: undefined,
-      fromBeginning: false,
+      startFrom: 'resume',
       ssl: false,
       preserveTimestamp: false,
       preservePartition: false,

@@ -56,10 +56,13 @@
       <input id="src-topic" placeholder="source-topic" />
       <label>Consumer Group ID</label>
       <input id="src-group" placeholder="kafka-bridge-group" />
-      <div class="checkbox-row">
-        <input type="checkbox" id="src-from-beginning" />
-        <label style="margin:0">처음부터 읽기 (fromBeginning)</label>
-      </div>
+      <label for="src-start-from">시작 위치 (시작 버튼을 누를 때 적용)</label>
+      <select id="src-start-from">
+        <option value="resume">이어서 — 마지막으로 처리한 다음부터 (새 그룹이면 최신부터)</option>
+        <option value="latest">최신부터 — 시작 시점 이후 들어오는 메시지만</option>
+        <option value="earliest">처음부터 — 토픽에 남아 있는 가장 오래된 메시지부터</option>
+      </select>
+      <div class="hint" style="margin-left:0">최신부터/처음부터는 그룹의 오프셋을 옮깁니다. 서버 재시작 시 자동 시작과 장애 후 자동 복구는 항상 "이어서"로 동작합니다.</div>
       <div class="checkbox-row">
         <input type="checkbox" id="src-ssl" />
         <label style="margin:0">SSL 사용</label>
