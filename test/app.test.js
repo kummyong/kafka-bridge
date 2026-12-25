@@ -272,6 +272,19 @@ describe('createApp', () => {
     expect(res.body.messages).toEqual([{ key: 'k', value: 'v', status: 'forwarded' }]);
   });
 
+  test('GET /api/metrics proxies bridge.getMetrics()', async () => {
+    const sample = { status: 'running', ratePerSec: 1.5, lag: 3 };
+    const bridge = makeFakeBridge({
+      getMetrics: jest.fn().mockReturnValue(sample),
+    });
+    const app = createApp({ bridge, configPath });
+
+    const res = await request(app).get('/api/metrics');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(sample);
+  });
+
   test('serves static files from staticDir when provided', async () => {
     const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kafka-bridge-static-'));
     fs.writeFileSync(path.join(staticDir, 'hello.txt'), 'hi there');

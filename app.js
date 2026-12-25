@@ -155,6 +155,10 @@ function createApp({ bridge, configPath, staticDir, auth }) {
     res.json(bridge.getStatus());
   });
 
+  app.get('/api/metrics', (req, res) => {
+    res.json(bridge.getMetrics());
+  });
+
   app.get('/api/logs', (req, res) => {
     res.json({ logs });
   });

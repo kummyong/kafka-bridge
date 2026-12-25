@@ -734,4 +734,150 @@ describe('KafkaBridge', () => {
       expect(p.disconnect).toHaveBeenCalled();
     }
   });
+
+  const metricsConfig = {
+    source: { brokers: ['src:9092'], topic: 'orders', groupId: 'g1' },
+    target: { brokers: ['dst:9092'], topic: 'orders-out' },
+  };
+
+  test('getMetrics reports lag and connection state after forwarding', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    await bridge.consumer.eachBatch({
+      batch: { topic: 'orders', partition: 0, highWatermark: '10', messages: [msg(5, 'k1', 'v1'), msg(6, 'k2', 'v2')] },
+      resolveOffset: jest.fn(),
+      heartbeat: jest.fn().mockResolvedValue(undefined),
+      isRunning: () => true,
+      isStale: () => false,
+    });
+    const m = bridge.getMetrics();
+    expect(m.connections).toEqual({ source: 'connected', target: 'connected' });
+    expect(m.lag).toBe(3);
+    expect(m.partitions).toHaveLength(1);
+    expect(m.partitions[0].partition).toBe(0);
+    expect(m.partitions[0].lastOffset).toBe('6');
+    expect(m.partitions[0].highWatermark).toBe('10');
+    expect(m.partitions[0].lag).toBe(3);
+    await bridge.stop();
+  });
+
+  test('getMetrics marks target error on send failure and keeps source connected on restartable crash', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    bridge.producer.send.mockRejectedValueOnce(new Error('send failed'));
+    await expect(deliver(bridge.consumer, 0, [msg(0, 'k', 'v')]).promise).rejects.toThrow('send failed');
+    expect(bridge.getMetrics().connections).toEqual({ source: 'connected', target: 'error' });
+    bridge.consumer.emit(bridge.consumer.events.CRASH, { error: new Error('send failed'), restart: true });
+    expect(bridge.getMetrics().connections).toEqual({ source: 'connected', target: 'error' });
+    await bridge.stop();
+  });
+
+  test('getMetrics marks source error on restartable crash and restores connected on GROUP_JOIN', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    bridge.consumer.emit(bridge.consumer.events.CRASH, { error: new Error('broker down'), restart: true });
+    expect(bridge.getMetrics().connections.source).toBe('error');
+    bridge.consumer.emit(bridge.consumer.events.GROUP_JOIN, {});
+    expect(bridge.getMetrics().connections.source).toBe('connected');
+    await bridge.stop();
+  });
+
+  test('getMetrics resets metrics on restart', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    await deliver(bridge.consumer, 0, [msg(0, 'k', 'v')]).promise;
+    expect(bridge.getMetrics().partitions).toHaveLength(1);
+    await bridge.stop();
+    await bridge.start(metricsConfig);
+    const m = bridge.getMetrics();
+    expect(m.partitions).toEqual([]);
+    expect(m.lastForwardedAt).toBeNull();
+    expect(m.lag).toBeNull();
+    await bridge.stop();
+  });
+
+  test('getMetrics returns null lag and disconnected connections after stop', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    await bridge.consumer.eachBatch({
+      batch: { topic: 'orders', partition: 0, highWatermark: '10', messages: [msg(5, 'k', 'v')] },
+      resolveOffset: jest.fn(),
+      heartbeat: jest.fn().mockResolvedValue(undefined),
+      isRunning: () => true,
+      isStale: () => false,
+    });
+    await bridge.stop();
+    const m = bridge.getMetrics();
+    expect(m.lag).toBeNull();
+    expect(m.connections).toEqual({ source: 'disconnected', target: 'disconnected' });
+    expect(m.partitions[0].lag).toBeNull();
+  });
+
+  test('getMetrics handles empty batch without error', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    await expect(deliver(bridge.consumer, 0, []).promise).resolves.toBeUndefined();
+    expect(bridge.getMetrics().partitions).toEqual([]);
+    await bridge.stop();
+  });
+
+  test('getMetrics reports disconnected when in-flight send finishes during stop', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    const { consumer, producer } = bridge;
+
+    let markSendStarted;
+    const sendStarted = new Promise((resolve) => {
+      markSendStarted = resolve;
+    });
+    let resolveSend;
+    const sendPending = new Promise((resolve) => {
+      resolveSend = resolve;
+    });
+    producer.send.mockImplementationOnce(async () => {
+      markSendStarted();
+      await sendPending;
+    });
+
+    const delivery = deliver(consumer, 0, [msg('0', null, 'v')]);
+    await sendStarted;
+
+    consumer.disconnect.mockImplementationOnce(() => delivery.promise);
+    const stopPromise = bridge.stop();
+    resolveSend();
+    await stopPromise;
+
+    const metrics = bridge.getMetrics();
+    expect(metrics.status).toBe('stopped');
+    expect(metrics.connections).toEqual({
+      source: 'disconnected',
+      target: 'disconnected',
+    });
+  });
+
+  test('stop marks latest history lag as null', async () => {
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig);
+    const { consumer } = bridge;
+
+    await consumer.eachBatch({
+      batch: {
+        partition: 0,
+        highWatermark: '10',
+        messages: [msg('0', null, 'v')],
+      },
+      resolveOffset: () => {},
+      heartbeat: async () => {},
+      commitOffsetsIfNecessary: async () => {},
+      isRunning: () => true,
+      isStale: () => false,
+    });
+
+    const beforePoints = bridge.getMetrics().history.points;
+    expect(beforePoints[beforePoints.length - 1].lag).toBe(9);
+
+    await bridge.stop();
+    const afterPoints = bridge.getMetrics().history.points;
+    expect(afterPoints[afterPoints.length - 1].lag).toBe(null);
+  });
 });

@@ -1,5 +1,6 @@
 const { Kafka, logLevel } = require('kafkajs');
 const EventEmitter = require('events');
+const BridgeMetrics = require('./metrics');
 
 const MAX_RECENT_MESSAGES = 20;
 const MAX_PREVIEW_LENGTH = 500;
@@ -71,6 +72,7 @@ class KafkaBridge extends EventEmitter {
     this.startPromise = null;
     this.stopRequested = false;
     this.coordinatorRetryDelayMs = 1000;
+    this.metrics = new BridgeMetrics();
   }
 
   log(message) {
@@ -95,6 +97,21 @@ class KafkaBridge extends EventEmitter {
     return this.recentMessages;
   }
 
+  getMetrics() {
+    const snapshot = this.metrics.snapshot({ running: this.status === 'running' });
+    const connections =
+      this.status === 'stopped' || this.status === 'error'
+        ? { source: 'disconnected', target: 'disconnected' }
+        : snapshot.connections;
+    return {
+      status: this.status,
+      stats: this.stats,
+      lastError: this.lastError,
+      ...snapshot,
+      connections,
+    };
+  }
+
   /**
    * @param {object} config  { source, target }
    * @param {object} [options]
@@ -112,6 +129,7 @@ class KafkaBridge extends EventEmitter {
     this.status = 'starting';
     this.lastError = null;
     this.stats = { consumed: 0, produced: 0, errors: 0, startedAt: null };
+    this.metrics.reset();
     this.recentMessages = [];
     this.stopRequested = false;
 
@@ -136,6 +154,7 @@ class KafkaBridge extends EventEmitter {
 
       this.producer = targetKafka.producer();
       await this.producer.connect();
+      this.metrics.setConnection('target', 'connected');
       this.log(`Connected producer to target cluster (${target.brokers.join(', ')})`);
 
       if (target.preservePartition) {
@@ -169,7 +188,9 @@ class KafkaBridge extends EventEmitter {
 
       this.consumer = sourceKafka.consumer({ groupId });
       this.consumer.on(this.consumer.events.CRASH, ({ payload }) => this.handleCrash(payload));
+      this.consumer.on(this.consumer.events.GROUP_JOIN, () => this.metrics.setConnection('source', 'connected'));
       await this.consumer.connect();
+      this.metrics.setConnection('source', 'connected');
       await this.consumer.subscribe({ topic: source.topic, fromBeginning: startFrom === 'earliest' });
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
 
@@ -249,6 +270,10 @@ class KafkaBridge extends EventEmitter {
   }
 
   async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
+    this.metrics.setConnection('source', 'connected');
+    if (batch.messages.length > 0) {
+      this.metrics.recordBatch(batch.partition, batch.highWatermark, batch.messages[0].offset);
+    }
     for (let i = 0; i < batch.messages.length; i += MAX_SEND_BATCH) {
       if (!isRunning() || isStale()) return;
       const chunk = batch.messages.slice(i, i + MAX_SEND_BATCH);
@@ -271,6 +296,8 @@ class KafkaBridge extends EventEmitter {
         });
       } catch (err) {
         this.stats.errors += chunk.length;
+        this.metrics.recordError(chunk.length);
+        this.metrics.setConnection('target', 'error');
         this.lastError = err.message;
         entries.forEach((entry) => {
           entry.status = 'error';
@@ -287,6 +314,8 @@ class KafkaBridge extends EventEmitter {
       }
 
       this.stats.produced += chunk.length;
+      this.metrics.recordForwarded(batch.partition, chunk.length, chunk[chunk.length - 1].offset);
+      this.metrics.setConnection('target', 'connected');
       entries.forEach((entry) => {
         entry.status = 'forwarded';
         this.recordMessage(entry);
@@ -300,6 +329,10 @@ class KafkaBridge extends EventEmitter {
     const message = error && error.message ? error.message : String(error);
     this.lastError = message;
     if (restart) {
+      // Keep target errors attributed to target rather than marking source as errored.
+      if (this.metrics.connections.target !== 'error') {
+        this.metrics.setConnection('source', 'error');
+      }
       this.log(`Consumer crashed and will restart automatically: ${message}`);
       return;
     }
@@ -309,6 +342,8 @@ class KafkaBridge extends EventEmitter {
   }
 
   async disconnectClients() {
+    this.metrics.setConnection('source', 'disconnected');
+    this.metrics.setConnection('target', 'disconnected');
     const clients = [
       ['consumer', this.consumer],
       ['producer', this.producer],
@@ -324,6 +359,8 @@ class KafkaBridge extends EventEmitter {
         this.log(`ERROR disconnecting ${name}: ${err.message}`);
       }
     }
+    // Mark lag unknown after clients drain so late sends cannot overwrite it.
+    this.metrics.markLagUnknown();
   }
 
   async stop() {

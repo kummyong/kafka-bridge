@@ -76,7 +76,7 @@ function createConsumer() {
     run: jest.fn().mockImplementation(async ({ eachBatch }) => {
       consumer.eachBatch = eachBatch;
     }),
-    events: { CRASH: 'consumer.crash' },
+    events: { CRASH: 'consumer.crash', GROUP_JOIN: 'consumer.group_join' },
     listeners: {},
     on: jest.fn((eventName, listener) => {
       consumer.listeners[eventName] = listener;
