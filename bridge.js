@@ -190,10 +190,10 @@ class KafkaBridge extends EventEmitter {
 
       for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
         try {
-          const offsets = await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
-          if (startFrom === 'earliest' && requestedCatchUpLimit > 0 && Array.isArray(offsets)) {
+          const catchUpOffsets = await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+          if (requestedCatchUpLimit > 0 && Array.isArray(catchUpOffsets)) {
             const targets = new Map();
-            for (const { partition, low, high } of offsets) {
+            for (const { partition, low, high } of catchUpOffsets) {
               if (BigInt(low) < BigInt(high)) {
                 targets.set(partition, BigInt(high));
               }
@@ -248,7 +248,9 @@ class KafkaBridge extends EventEmitter {
       });
       await consumer.connect();
       this.metrics.setConnection('source', 'connected');
-      await consumer.subscribe({ topic: source.topic, fromBeginning: startFrom === 'earliest' });
+      // Every partition already has a committed start offset above; fromBeginning: true only
+      // ensures an offset purged mid-run resets to the oldest remaining message instead of latest.
+      await consumer.subscribe({ topic: source.topic, fromBeginning: true });
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
 
       await consumer.run({
@@ -291,68 +293,106 @@ class KafkaBridge extends EventEmitter {
   }
 
   /**
-   * Sets the group's committed offsets before the consumer joins.
+   * Sets the group's committed offsets before the consumer joins and returns the partitions
+   * to throttle while catching up (all for earliest, expired-offset ones for resume, none for latest).
    * - latest/earliest: every partition is moved to the topic's end/start.
-   * - resume: partitions that already have a committed offset are left alone. Partitions
-   *   without one (a new group, or a partition that never received a message while the
-   *   bridge ran) are pinned to their current end. Without this, kafkajs would resolve
-   *   them to "latest" at some later restart and silently skip whatever arrived meanwhile.
+   * - resume: in-range committed offsets are left alone. Missing ones (-1 or absent) and
+   *   offsets beyond high are moved to high; offsets below low are moved to low so remaining
+   *   messages are forwarded instead of skipped.
    */
   async prepareGroupOffsets(kafka, groupId, topic, startFrom) {
     const admin = kafka.admin();
     await admin.connect();
     try {
       let committedByPartition = null;
-      let missing = null;
       if (startFrom === 'resume') {
         const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
         committedByPartition = new Map(committed.partitions.map((p) => [p.partition, p.offset]));
-        missing = committed.partitions.filter((p) => p.offset === '-1').map((p) => p.partition);
       }
 
       const offsets = await admin.fetchTopicOffsets(topic);
 
-      const seeds = offsets.map(({ partition, high, low }) => {
+      if (startFrom !== 'resume') {
+        const targetField = startFrom === 'earliest' ? 'low' : 'high';
+        const partitions = offsets.map((o) => ({ partition: o.partition, offset: o[targetField] }));
+        await admin.setOffsets({ groupId, topic, partitions });
+
+        const seeds = offsets.map(({ partition, high, low }) => ({
+          partition,
+          nextOffset: startFrom === 'earliest' ? low : high,
+          highWatermark: high,
+        }));
+        this.metrics.seedPartitions(seeds);
+
+        const summary = partitions.map((p) => `p${p.partition}=${p.offset}`).join(', ');
+        this.log(`Start position: moved group "${groupId}" to ${startFrom} offsets (${summary})`);
+        return startFrom === 'earliest' ? offsets : [];
+      }
+
+      const missing = [];
+      const expired = [];
+      const beyond = [];
+      const updates = [];
+      let deletedCount = 0n;
+
+      const seeds = offsets.map((entry) => {
+        const { partition, high, low } = entry;
         const highBig = BigInt(high);
         const lowBig = BigInt(low);
+        const saved = committedByPartition.get(partition);
         let nextOffset;
-        if (startFrom === 'earliest') {
-          nextOffset = low;
-        } else if (startFrom === 'latest') {
+        if (saved === undefined || saved === '-1') {
           nextOffset = high;
+          missing.push({ partition, offset: high });
+          updates.push({ partition, offset: high });
         } else {
-          const saved = committedByPartition ? committedByPartition.get(partition) : undefined;
-          // With fromBeginning: false, kafkajs jumps out-of-range committed offsets to high.
-          if (saved !== undefined && saved !== '-1') {
-            const savedBig = BigInt(saved);
-            nextOffset = savedBig >= lowBig && savedBig <= highBig ? saved : high;
-          } else {
+          const savedBig = BigInt(saved);
+          if (savedBig < lowBig) {
+            nextOffset = low;
+            expired.push(entry);
+            updates.push({ partition, offset: low });
+            deletedCount += lowBig - (savedBig > 0n ? savedBig : 0n);
+          } else if (savedBig > highBig) {
             nextOffset = high;
+            beyond.push({ partition, offset: high });
+            updates.push({ partition, offset: high });
+          } else {
+            nextOffset = saved;
           }
         }
         return { partition, nextOffset, highWatermark: high };
       });
 
-      if (startFrom === 'resume' && missing.length === 0) {
-        this.metrics.seedPartitions(seeds);
-        this.log(`Start position: resume from committed offsets of group "${groupId}"`);
-        return;
+      if (updates.length > 0) {
+        await admin.setOffsets({ groupId, topic, partitions: updates });
       }
-
-      const partitions = offsets
-        .filter(({ partition }) => missing === null || missing.includes(partition))
-        .map(({ partition, high, low }) => ({ partition, offset: startFrom === 'earliest' ? low : high }));
-      await admin.setOffsets({ groupId, topic, partitions });
 
       this.metrics.seedPartitions(seeds);
 
-      const summary = partitions.map((p) => `p${p.partition}=${p.offset}`).join(', ');
-      this.log(
-        startFrom === 'resume'
-          ? `Start position: resume group "${groupId}"; partitions without a committed offset pinned to latest (${summary})`
-          : `Start position: moved group "${groupId}" to ${startFrom} offsets (${summary})`
-      );
-      return offsets;
+      if (updates.length === 0) {
+        this.log(`Start position: resume from committed offsets of group "${groupId}"`);
+      } else {
+        if (missing.length > 0) {
+          const summary = missing.map((p) => `p${p.partition}=${p.offset}`).join(', ');
+          this.log(
+            `Start position: resume group "${groupId}"; partitions without a committed offset pinned to latest (${summary})`
+          );
+        }
+        if (expired.length > 0) {
+          const summary = expired.map((p) => `p${p.partition}=${p.low}`).join(', ');
+          this.log(
+            `WARNING: ${deletedCount} message(s) after the committed offsets were already deleted from "${topic}"; continuing from the oldest remaining messages (${summary})`
+          );
+        }
+        if (beyond.length > 0) {
+          const summary = beyond.map((p) => `p${p.partition}=${p.offset}`).join(', ');
+          this.log(
+            `WARNING: committed offsets are beyond the end of "${topic}"; continuing from latest (${summary})`
+          );
+        }
+      }
+
+      return expired;
     } finally {
       await admin.disconnect();
     }

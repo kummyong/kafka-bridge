@@ -63,7 +63,7 @@ describe('KafkaBridge', () => {
     const consumer = __consumerInstances[0];
     expect(producer.connect).toHaveBeenCalledTimes(1);
     expect(consumer.connect).toHaveBeenCalledTimes(1);
-    expect(consumer.subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: false });
+    expect(consumer.subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: true });
 
     expect(__kafkaConstructorCalls[0]).toMatchObject({ brokers: ['localhost:9092'] });
     expect(__kafkaConstructorCalls[1]).toMatchObject({ brokers: ['localhost:9093'] });
@@ -85,7 +85,7 @@ describe('KafkaBridge', () => {
         { partition: 1, offset: '101' },
       ],
     });
-    expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: false });
+    expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: true });
   });
 
   test('resume pins only partitions that have no committed offset', async () => {
@@ -146,7 +146,7 @@ describe('KafkaBridge', () => {
     );
     expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({
       topic: 'orders',
-      fromBeginning: startFrom === 'earliest',
+      fromBeginning: true,
     });
     expect(logs.some((l) => l.includes(`moved group "g1" to ${startFrom} offsets (p0=${expected[0]}, p1=${expected[1]})`))).toBe(true);
     expect(bridge.status).toBe('running');
@@ -1066,20 +1066,115 @@ describe('KafkaBridge', () => {
     await bridge.stop();
   });
 
-  test('getMetrics resets out-of-range committed offsets to high when seeding resume lag', async () => {
+  test('resume rewinds expired offsets to low, resets beyond-high offsets to high, and logs both warnings', async () => {
     __setTopicPartitions('orders', 2);
     __setCommittedOffsets('orders', { 0: '500', 1: '0' });
     const bridge = new KafkaBridge();
+    const logs = [];
+    bridge.on('log', (line) => logs.push(line));
     await bridge.start(metricsConfig, { startFrom: 'resume' });
     const admin = __adminInstances[__adminInstances.length - 1];
     expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
-    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(admin.setOffsets).toHaveBeenCalledTimes(1);
+    expect(admin.setOffsets).toHaveBeenCalledWith(
+      expect.objectContaining({
+        topic: 'orders',
+        partitions: [
+          { partition: 0, offset: '100' },
+          { partition: 1, offset: '1' },
+        ],
+      })
+    );
     const m = bridge.getMetrics();
-    expect(m.lag).toBe(0);
+    expect(m.lag).toBe(100);
     expect(m.partitions).toEqual([
       { partition: 0, lastOffset: null, highWatermark: '100', lag: 0, lastForwardedAt: null },
-      { partition: 1, lastOffset: null, highWatermark: '101', lag: 0, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 100, lastForwardedAt: null },
     ]);
+    expect(
+      logs.some((l) =>
+        l.includes(
+          'WARNING: 1 message(s) after the committed offsets were already deleted from "orders"; continuing from the oldest remaining messages (p1=1)'
+        )
+      )
+    ).toBe(true);
+    expect(
+      logs.some((l) =>
+        l.includes('WARNING: committed offsets are beyond the end of "orders"; continuing from latest (p0=100)')
+      )
+    ).toBe(true);
+    await bridge.stop();
+  });
+
+  test('resume applies catchUpLimit to expired partitions until caught up', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '0' });
+    const bridge = new KafkaBridge();
+    let now = 0;
+    bridge.now = () => now;
+    bridge.sleep = jest.fn(async (ms) => {
+      now += ms;
+    });
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 10 });
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+    const consumer = __consumerInstances[__consumerInstances.length - 1];
+    await deliver(consumer, 1, [msg('100', 'k', 'v')]).promise;
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume disables catch-up rate limit when catchUpLimit is 0', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '0' });
+    const bridge = new KafkaBridge();
+    bridge.now = () => 0;
+    bridge.sleep = jest.fn().mockResolvedValue(undefined);
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 0 });
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume does not enable catch-up rate limit when all committed offsets are in range', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '50' });
+    const bridge = new KafkaBridge();
+    bridge.now = () => 0;
+    bridge.sleep = jest.fn().mockResolvedValue(undefined);
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 10 });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume with mixed missing and expired offsets calls setOffsets once with high and low', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '-1', 1: '0' });
+    const bridge = new KafkaBridge();
+    const logs = [];
+    bridge.on('log', (line) => logs.push(line));
+    await bridge.start(metricsConfig, { startFrom: 'resume' });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.setOffsets).toHaveBeenCalledTimes(1);
+    expect(admin.setOffsets).toHaveBeenCalledWith(
+      expect.objectContaining({
+        topic: 'orders',
+        partitions: [
+          { partition: 0, offset: '100' },
+          { partition: 1, offset: '1' },
+        ],
+      })
+    );
+    expect(
+      logs.some((l) => l.includes('partitions without a committed offset pinned to latest (p0=100)'))
+    ).toBe(true);
+    expect(
+      logs.some((l) =>
+        l.includes(
+          'WARNING: 1 message(s) after the committed offsets were already deleted from "orders"; continuing from the oldest remaining messages (p1=1)'
+        )
+      )
+    ).toBe(true);
     await bridge.stop();
   });
 

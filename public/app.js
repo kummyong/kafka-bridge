@@ -313,7 +313,7 @@
     }
     const parts = [];
     if (startVal === 'resume') {
-      parts.push("처음 시작하는 작업은 그때부터 새로 들어오는 메시지만 전달합니다. 이미 쌓인 것도 보내려면 '처음부터'를 고르세요.");
+      parts.push("처음 시작하는 작업은 그때부터 새로 들어오는 메시지만 전달하고, 이미 쌓인 것도 보내려면 '처음부터'를 고르세요. 멈춘 사이 A에서 메시지가 지워졌으면 남은 것부터 속도를 제한해 보냅니다.");
     } else if (startVal === 'earliest') {
       parts.push('시작할 때마다 이미 보낸 메시지도 다시 보냅니다. 쌓인 메시지를 따라잡을 때까지만 속도를 제한합니다. 0은 제한 없음입니다.');
     } else if (startVal === 'latest') {
@@ -753,7 +753,9 @@
     const startFrom = job.startFrom || 'resume';
     const catchUpLimit = getJobCatchUpLimit(job);
     if (job.catchUpActive) {
-      entry.tagSpan.textContent = `처음부터 · 초당 ${formatInt(catchUpLimit)}건 제한 중`;
+      entry.tagSpan.textContent = startFrom === 'earliest'
+        ? `처음부터 · 초당 ${formatInt(catchUpLimit)}건 제한 중`
+        : `초당 ${formatInt(catchUpLimit)}건 제한 중`;
       entry.tagSpan.hidden = false;
     } else if (startFrom === 'latest') {
       entry.tagSpan.textContent = '최신부터';
