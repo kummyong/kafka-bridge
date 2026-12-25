@@ -14,7 +14,10 @@ function disconnectWithoutWaiting(consumer) {
   } catch {}
 }
 
-async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, signal, timeoutMs = 60000 }) {
+async function commitGroupOffsets(
+  kafka,
+  { admin, groupId, topic, partitions, signal, timeoutMs = 60000, leaveGraceMs = 5000 }
+) {
   if (signal && signal.aborted) {
     throw new Error(CANCEL_MESSAGE);
   }
@@ -29,11 +32,44 @@ async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, si
   let committed = false;
   let disconnected = false;
   let joining = false;
+  let cancelling = false;
+  let leaving = false;
+  let runPromise = null;
+  let commitPromise = null;
+  // null: nothing sent yet, 'unknown': commit sent without a confirmed result, 'saved': confirmed.
+  let commitState = null;
   let finish;
   let timer = null;
+  let graceTimer = null;
+  let commitWaitTimer = null;
+
+  // A commit that was already sent cannot be taken back, so report what is known about it.
+  const cancel = () => finish(Object.assign(new Error(CANCEL_MESSAGE), { commitState }));
 
   const onAbort = () => {
-    finish(new Error(CANCEL_MESSAGE));
+    if (!runPromise || disconnected) {
+      cancel();
+      return;
+    }
+    // Already in (or joining) the group: leave before reporting the cancellation, otherwise an
+    // immediate restart finds this member. A broker that does not answer only delays us briefly.
+    cancelling = true;
+    clearTimeout(timer);
+    graceTimer = setTimeout(cancel, leaveGraceMs);
+    // Stop waiting for a stuck commit early enough to leave the group: kafkajs would keep retrying it
+    // (moving the position after the stop) and keep this member alive.
+    const commitWait = new Promise((resolve) => {
+      commitWaitTimer = setTimeout(resolve, leaveGraceMs * 0.8);
+    });
+    runPromise
+      .then(() => Promise.race([commitPromise, commitWait]))
+      .catch(() => {})
+      .then(() => {
+        leaving = true;
+        return consumer.disconnect();
+      })
+      .catch(() => {})
+      .then(cancel);
   };
 
   const done = new Promise((resolve, reject) => {
@@ -44,6 +80,8 @@ async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, si
         clearTimeout(timer);
         timer = null;
       }
+      clearTimeout(graceTimer);
+      clearTimeout(commitWaitTimer);
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
@@ -66,7 +104,7 @@ async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, si
   }, timeoutMs);
 
   consumer.on(consumer.events.CRASH, ({ payload }) => {
-    if (committed) return;
+    if (committed || cancelling) return;
     finish((payload && payload.error) || new Error('Consumer crashed while saving start position'));
   });
 
@@ -96,49 +134,49 @@ async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, si
       );
     }
 
-    let runPromise;
     joining = true;
-    try {
-      runPromise = consumer.run({
+    runPromise = (async () =>
+      consumer.run({
         autoCommit: false,
         eachBatchAutoResolve: false,
         eachBatch: async () => {},
-      });
-    } catch (err) {
-      joining = false;
-      throw err;
-    }
+      }))();
 
     let runSettled = false;
     const onRunSettled = () => {
       if (runSettled) return;
       runSettled = true;
       joining = false;
-      if (settled && !disconnected) {
+      if (settled && !disconnected && !cancelling) {
         disconnected = true;
         disconnectWithoutWaiting(consumer);
       }
     };
 
-    Promise.resolve(runPromise).then(onRunSettled, (err) => {
-      if (committed) {
-        joining = false;
-        return;
-      }
-      finish(err);
+    runPromise.then(onRunSettled, (err) => {
+      if (!cancelling) finish(err);
       onRunSettled();
     });
 
     consumer.pause([{ topic }]);
 
     await runPromise;
-    if (settled) {
+    if (settled || cancelling) {
       return;
     }
 
-    await consumer.commitOffsets(
-      partitions.map(({ partition, offset }) => ({ topic, partition, offset }))
-    );
+    commitState = 'unknown';
+    commitPromise = (async () => {
+      await consumer.commitOffsets(
+        partitions.map(({ partition, offset }) => ({ topic, partition, offset }))
+      );
+      // Once the consumer is stopping, kafkajs resolves a failed commit as well.
+      if (!leaving) commitState = 'saved';
+    })();
+    await commitPromise;
+    if (cancelling) {
+      return;
+    }
     if (settled) {
       disconnectWithoutWaiting(consumer);
       return;
@@ -150,7 +188,7 @@ async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, si
     } catch {} finally {
       disconnected = true;
     }
-    if (settled) {
+    if (settled || cancelling) {
       return;
     }
 
@@ -189,14 +227,16 @@ async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, si
 
     finish(null);
   })();
-  workflow.catch((err) => finish(err));
+  workflow.catch((err) => {
+    if (!cancelling) finish(err);
+  });
 
   try {
     await done;
   } catch (err) {
     // Defer disconnect while joining so kafkajs finishes JoinGroup and leaves
     // the group cleanly instead of leaving an orphaned member on the broker.
-    if (!disconnected && !joining) {
+    if (!disconnected && !joining && !cancelling) {
       disconnectWithoutWaiting(consumer);
     }
     throw withTopicGuide(err, { side: 'A', topic });

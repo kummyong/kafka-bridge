@@ -61,6 +61,12 @@ function disconnectInBackground(client) {
   } catch {}
 }
 
+function createCancelError() {
+  const err = new Error('Start cancelled by stop request');
+  err.isStartCancelled = true;
+  return err;
+}
+
 class KafkaBridge extends EventEmitter {
   constructor() {
     super();
@@ -77,6 +83,7 @@ class KafkaBridge extends EventEmitter {
     this.runId = 0;
     this.topics = { source: null, target: null };
     this.coordinatorRetryDelayMs = 1000;
+    this.joinGraceMs = 5000;
     this.metrics = new BridgeMetrics();
     this.now = Date.now;
     this.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -195,9 +202,7 @@ class KafkaBridge extends EventEmitter {
         () => disconnectInBackground(client),
         () => disconnectInBackground(client)
       );
-      const err = new Error('Start cancelled by stop request');
-      err.isStartCancelled = true;
-      return err;
+      return createCancelError();
     };
 
     if (signal.aborted) {
@@ -212,6 +217,52 @@ class KafkaBridge extends EventEmitter {
         op.then(resolve, reject);
       });
     } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  // Closing the lookup connection must not hide the error (or result) of the lookup itself.
+  async releaseAdmin(admin) {
+    if (this.stopRequested) {
+      disconnectInBackground(admin);
+      return;
+    }
+    try {
+      await this.cancellable(admin, admin.disconnect());
+    } catch (err) {
+      if (err.isStartCancelled) throw err;
+      this.log(`WARNING: could not close admin connection: ${err.message}`);
+    }
+  }
+
+  /**
+   * Waits for consumer.run() to join the group. On stop, allow the join a short grace period:
+   * kafkajs only sends LeaveGroup after joining, so dropping the connection earlier would leave
+   * an orphaned member. If the broker does not answer in time, finish the stop and leave later.
+   */
+  async waitForJoin(consumer, running) {
+    const { signal } = this.startAbort;
+    let timer = null;
+    let onAbort;
+    const expired = new Promise((_, reject) => {
+      onAbort = () => {
+        timer = setTimeout(() => {
+          if (this.consumer === consumer) this.consumer = null;
+          const leave = () => disconnectInBackground(consumer);
+          running.then(leave, leave);
+          reject(createCancelError());
+        }, this.joinGraceMs);
+      };
+    });
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      await Promise.race([running, expired]);
+    } finally {
+      clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
     }
   }
@@ -267,6 +318,13 @@ class KafkaBridge extends EventEmitter {
           }
           break;
         } catch (err) {
+          if (this.stopRequested && err && err.commitState) {
+            this.log(
+              err.commitState === 'saved'
+                ? `WARNING: stopped after the start position of group "${groupId}" was already moved (${startFrom})`
+                : `WARNING: stopped while saving the start position of group "${groupId}" (${startFrom}); it may or may not have been moved`
+            );
+          }
           if (this.startCancelled()) return;
           const errType = [err && err.type, err && err.cause && err.cause.type]
             .find((t) => COORDINATOR_RETRY_TYPES.includes(t));
@@ -276,8 +334,10 @@ class KafkaBridge extends EventEmitter {
           this.log(
             `Coordinator not ready (${errType}, attempt ${attempt}/${MAX_COORDINATOR_RETRIES}); retrying in ${this.coordinatorRetryDelayMs}ms`
           );
-          await new Promise((resolve) => setTimeout(resolve, this.coordinatorRetryDelayMs));
-          if (this.startCancelled()) return;
+          await this.cancellable(
+            null,
+            new Promise((resolve) => setTimeout(resolve, this.coordinatorRetryDelayMs))
+          );
         }
       }
       if (this.startCancelled()) return;
@@ -287,12 +347,12 @@ class KafkaBridge extends EventEmitter {
         // Passing `retry` replaces kafkajs defaults, so preserve `retries: 5` explicitly.
         retry: {
           retries: 5,
-          restartOnFailure: async () => this.consumer === consumer,
+          restartOnFailure: async () => this.consumer === consumer && !this.stopRequested,
         },
       });
       this.consumer = consumer;
       consumer.on(consumer.events.CRASH, ({ payload }) => {
-        if (this.consumer !== consumer) return;
+        if (this.consumer !== consumer || this.stopRequested) return;
         this.handleCrash(payload);
       });
       consumer.on(consumer.events.GROUP_JOIN, () => {
@@ -314,13 +374,14 @@ class KafkaBridge extends EventEmitter {
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
       if (this.startCancelled()) return;
 
-      await consumer.run({
+      const running = consumer.run({
         eachBatchAutoResolve: false,
         eachBatch: async (payload) => {
           if (this.consumer !== consumer || this.stopRequested) return;
           await this.forwardBatch(producer, target, payload);
         },
       });
+      await this.waitForJoin(consumer, running);
 
       if (this.startCancelled()) return;
       if (this.consumer !== consumer) {
@@ -331,10 +392,8 @@ class KafkaBridge extends EventEmitter {
       this.stats.startedAt = new Date().toISOString();
       this.log('Bridge is running');
     } catch (err) {
-      if (err && err.isStartCancelled) {
-        this.startCancelled();
-        return;
-      }
+      // Once stop() is requested, any failure of the abandoned start counts as a cancellation.
+      if (this.startCancelled()) return;
       this.lastError = err.message;
       this.log(`ERROR starting bridge: ${err.message}`);
       await this.disconnectClients();
@@ -356,11 +415,7 @@ class KafkaBridge extends EventEmitter {
       if (err && err.isStartCancelled) throw err;
       throw withTopicGuide(err, { side, topic });
     } finally {
-      if (this.stopRequested) {
-        disconnectInBackground(admin);
-      } else {
-        await admin.disconnect();
-      }
+      await this.releaseAdmin(admin);
     }
   }
 
@@ -406,7 +461,14 @@ class KafkaBridge extends EventEmitter {
       if (startFrom !== 'resume') {
         const targetField = startFrom === 'earliest' ? 'low' : 'high';
         const partitions = offsets.map((o) => ({ partition: o.partition, offset: o[targetField] }));
-        await commitGroupOffsets(kafka, { admin, groupId, topic, partitions, signal: this.startAbort.signal });
+        await commitGroupOffsets(kafka, {
+          admin,
+          groupId,
+          topic,
+          partitions,
+          signal: this.startAbort.signal,
+          leaveGraceMs: this.joinGraceMs,
+        });
 
         const seeds = offsets.map(({ partition, high, low }) => ({
           partition,
@@ -462,7 +524,14 @@ class KafkaBridge extends EventEmitter {
       });
 
       if (updates.length > 0) {
-        await commitGroupOffsets(kafka, { admin, groupId, topic, partitions: updates, signal: this.startAbort.signal });
+        await commitGroupOffsets(kafka, {
+          admin,
+          groupId,
+          topic,
+          partitions: updates,
+          signal: this.startAbort.signal,
+          leaveGraceMs: this.joinGraceMs,
+        });
       }
 
       this.metrics.seedPartitions(seeds);
@@ -504,11 +573,7 @@ class KafkaBridge extends EventEmitter {
 
       return expired.map(({ partition, low, high }) => ({ partition, nextOffset: low, high }));
     } finally {
-      if (this.stopRequested) {
-        disconnectInBackground(admin);
-      } else {
-        await admin.disconnect();
-      }
+      await this.releaseAdmin(admin);
     }
   }
 

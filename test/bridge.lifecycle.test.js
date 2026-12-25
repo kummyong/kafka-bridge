@@ -129,7 +129,7 @@ describe('KafkaBridge lifecycle and safety', () => {
     await bridge.start(baseConfig, { startFrom: 'latest' });
     await stopPromise;
 
-    expect(capturedAdmin.disconnect).toHaveBeenCalledTimes(1);
+    expect(capturedAdmin.disconnect).toHaveBeenCalled();
     expect(__consumerInstances).toHaveLength(0);
     expect(bridge.getStatus().status).toBe('stopped');
     expect(bridge.getStatus().lastError).toBeNull();
@@ -585,6 +585,179 @@ describe('KafkaBridge lifecycle and safety', () => {
 
     expect(bridge.getStatus().status).toBe('stopped');
     expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test.each([
+    ['prepareGroupOffsets', baseConfig],
+    ['countPartitions', { ...baseConfig, target: { ...baseConfig.target, preservePartition: true } }],
+  ])('stop() cancels immediately while admin.disconnect hangs in %s', async (_name, config) => {
+    const orig = Kafka.prototype.admin;
+    let admin;
+    let reached;
+    const reachedPromise = new Promise((resolve) => {
+      reached = resolve;
+    });
+    jest.spyOn(Kafka.prototype, 'admin').mockImplementationOnce(function () {
+      admin = orig.call(this);
+      admin.disconnect.mockImplementation(() => {
+        reached();
+        return new Promise(() => {});
+      });
+      return admin;
+    });
+
+    const startPromise = bridge.start(config);
+    await reachedPromise;
+    await bridge.stop();
+    await expect(startPromise).resolves.toBeUndefined();
+
+    expect(__consumerInstances).toHaveLength(0);
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('keeps the original error when admin.disconnect also fails', async () => {
+    const authErr = Object.assign(new Error('not authorized'), { type: 'TOPIC_AUTHORIZATION_FAILED' });
+    const orig = Kafka.prototype.admin;
+    jest.spyOn(Kafka.prototype, 'admin').mockImplementationOnce(function () {
+      const admin = orig.call(this);
+      admin.fetchOffsets.mockRejectedValue(authErr);
+      admin.disconnect.mockRejectedValue(new Error('close failed'));
+      return admin;
+    });
+
+    await expect(bridge.start(baseConfig)).rejects.toThrow('A 토픽 "orders"을 읽을 권한이 없습니다');
+    expect(bridge.getStatus().lastError).toContain('읽을 권한이 없습니다');
+  });
+
+  test('stop() does not wait for the coordinator retry delay', async () => {
+    bridge.coordinatorRetryDelayMs = 60000;
+    jest.spyOn(global, 'setTimeout').mockImplementation(() => 0);
+    const waiting = new Promise((resolve) => {
+      bridge.on('log', (line) => {
+        if (line.includes('Coordinator not ready')) resolve();
+      });
+    });
+    commitGroupOffsets.mockRejectedValue(
+      Object.assign(new Error('moving'), { type: 'NOT_COORDINATOR_FOR_GROUP' })
+    );
+
+    const startPromise = bridge.start(baseConfig, { startFrom: 'latest' });
+    await waiting;
+    await bridge.stop();
+    await expect(startPromise).resolves.toBeUndefined();
+    expect(commitGroupOffsets).toHaveBeenCalledTimes(1);
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test.each([
+    ['saved', 'was already moved (latest)'],
+    ['unknown', 'may or may not have been moved'],
+    [null, null],
+  ])('logs the start position state when stopped during the commit (%s)', async (commitState, text) => {
+    const lines = [];
+    bridge.on('log', (line) => lines.push(line));
+    let stopPromise;
+    commitGroupOffsets.mockImplementationOnce(async () => {
+      stopPromise = bridge.stop();
+      throw Object.assign(new Error('Start cancelled by stop request'), { commitState });
+    });
+
+    await bridge.start(baseConfig, { startFrom: 'latest' });
+    await stopPromise;
+
+    const warnings = lines.filter((line) => line.includes('WARNING'));
+    expect(warnings).toHaveLength(text ? 1 : 0);
+    if (text) expect(warnings[0]).toContain(text);
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  describe('stop() while consumer.run is joining', () => {
+    let consumer;
+    let settle;
+    let joining;
+
+    beforeEach(() => {
+      const orig = Kafka.prototype.consumer;
+      joining = new Promise((reached) => {
+        jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+          consumer = orig.call(this, opts);
+          consumer.run.mockImplementation(({ eachBatch }) => {
+            consumer.eachBatch = eachBatch;
+            reached();
+            return new Promise((resolve, reject) => {
+              settle = { resolve, reject };
+            });
+          });
+          return consumer;
+        });
+      });
+    });
+
+    test('waits for a join that finishes within the grace period, then leaves once', async () => {
+      const startPromise = bridge.start(baseConfig);
+      await joining;
+      const stopPromise = bridge.stop();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(consumer.disconnect).not.toHaveBeenCalled();
+
+      settle.resolve();
+      await stopPromise;
+      await expect(startPromise).resolves.toBeUndefined();
+      expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+      expect(bridge.getStatus().status).toBe('stopped');
+    });
+
+    test.each(['run rejects', 'CRASH fires'])(
+      'treats a join failure after stop() as a cancellation when %s',
+      async (how) => {
+        const startPromise = bridge.start(baseConfig);
+        await joining;
+        const stopPromise = bridge.stop();
+        const error = new Error('join failed');
+        if (how === 'run rejects') {
+          settle.reject(error);
+        } else {
+          consumer.emit(consumer.events.CRASH, { error, restart: false });
+          settle.resolve();
+        }
+
+        await expect(startPromise).resolves.toBeUndefined();
+        await stopPromise;
+        expect(consumer.disconnect).toHaveBeenCalled();
+        expect(bridge.getStatus().status).toBe('stopped');
+        expect(bridge.getStatus().lastError).toBeNull();
+      }
+    );
+
+    test.each(['resolve', 'reject'])(
+      'finishes after the grace period and leaves only when a hung join later %ss',
+      async (outcome) => {
+        bridge.joinGraceMs = 10;
+        const startPromise = bridge.start(baseConfig);
+        await joining;
+        await bridge.stop();
+        await expect(startPromise).resolves.toBeUndefined();
+        expect(bridge.getStatus().status).toBe('stopped');
+        expect(consumer.disconnect).not.toHaveBeenCalled();
+
+        // A new run must not be affected by the late join of the old consumer.
+        await bridge.start(baseConfig);
+        const late = deliver(consumer, 0, [msg('100', 'k', 'v')]);
+        await late.promise;
+        expect(late.resolveOffset).not.toHaveBeenCalled();
+        settle[outcome](new Error('late join result'));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+        expect(bridge.getStatus().status).toBe('running');
+        expect(bridge.getStatus().lastError).toBeNull();
+        expect(bridge.getStatus().stats.produced).toBe(0);
+        await bridge.stop();
+      }
+    );
   });
 
   test('still rejects when connect fails without cancellation', async () => {

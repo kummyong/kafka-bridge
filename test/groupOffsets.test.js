@@ -279,7 +279,49 @@ describe('commitGroupOffsets', () => {
     expect(consumer.disconnect).toHaveBeenCalledTimes(2);
   });
 
-  test('defers disconnect until run resolves when aborted during join', async () => {
+  test.each(['resolves', 'rejects', 'crashes'])(
+    'leaves the group before reporting a cancellation when the join %s in time',
+    async (outcome) => {
+      let settleRun;
+      let resolveDisconnect;
+      const { kafka, admin, consumer, emit } = createFakeKafka();
+      consumer.run.mockImplementation(() => new Promise((resolve, reject) => {
+        settleRun = { resolve, reject };
+      }));
+      consumer.disconnect.mockImplementation(() => new Promise((resolve) => {
+        resolveDisconnect = resolve;
+      }));
+      const controller = new AbortController();
+      let finished = false;
+
+      const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+      const assertion = expect(promise).rejects.toThrow('Start cancelled by stop request');
+      promise.catch(() => {
+        finished = true;
+      });
+      await flush();
+      controller.abort();
+      await flush();
+      expect(consumer.disconnect).not.toHaveBeenCalled();
+
+      if (outcome === 'rejects') {
+        settleRun.reject(new Error('join failed'));
+      } else {
+        if (outcome === 'crashes') emit(EVENTS.CRASH, { error: new Error('join crashed') });
+        settleRun.resolve();
+      }
+      await flush();
+      expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+      expect(finished).toBe(false);
+
+      resolveDisconnect();
+      await assertion;
+      expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+      expect(consumer.commitOffsets).not.toHaveBeenCalled();
+    }
+  );
+
+  test('reports a cancellation after the grace period and leaves once a hung join ends', async () => {
     let resolveRun;
     const { kafka, admin, consumer } = createFakeKafka();
     consumer.run.mockImplementation(() => new Promise((resolve) => {
@@ -287,42 +329,88 @@ describe('commitGroupOffsets', () => {
     }));
     const controller = new AbortController();
 
-    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+    const promise = commitGroupOffsets(kafka, {
+      ...baseArgs, admin, signal: controller.signal, leaveGraceMs: 10,
+    });
     await flush();
     controller.abort();
 
     await expect(promise).rejects.toThrow('Start cancelled by stop request');
-    expect(consumer.disconnect).toHaveBeenCalledTimes(0);
-    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
+    expect(consumer.disconnect).not.toHaveBeenCalled();
 
     resolveRun();
     await flush();
-
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
-    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
+    expect(consumer.commitOffsets).not.toHaveBeenCalled();
   });
 
-  test('disconnects once after run rejects following abort during join', async () => {
-    let rejectRun;
+  test.each([
+    ['resolves', 'saved'],
+    ['rejects', 'unknown'],
+  ])('waits for an in-flight commit that %s and reports it as %s when aborted', async (how, state) => {
+    let settleCommit;
+    let finished = false;
     const { kafka, admin, consumer } = createFakeKafka();
-    consumer.run.mockImplementation(() => new Promise((_, reject) => {
-      rejectRun = reject;
+    consumer.commitOffsets.mockImplementation(() => new Promise((resolve, reject) => {
+      settleCommit = { resolves: resolve, rejects: () => reject(new Error('commit failed')) };
     }));
     const controller = new AbortController();
 
     const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+    const assertion = expect(promise).rejects.toMatchObject({
+      message: 'Start cancelled by stop request',
+      commitState: state,
+    });
+    promise.catch(() => {
+      finished = true;
+    });
+    await flush();
+    controller.abort();
+    await flush();
+    expect(finished).toBe(false);
+    expect(consumer.disconnect).not.toHaveBeenCalled();
+
+    settleCommit[how]();
+    await assertion;
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(admin.fetchOffsets).not.toHaveBeenCalled();
+  });
+
+  test('leaves the group within the grace period even if the commit hangs', async () => {
+    let resolveCommit;
+    const { kafka, admin, consumer } = createFakeKafka();
+    consumer.commitOffsets.mockImplementation(() => new Promise((resolve) => {
+      resolveCommit = resolve;
+    }));
+    // kafkajs resolves a pending commit once the consumer stops, whether it was saved or not.
+    consumer.disconnect.mockImplementation(async () => resolveCommit());
+    const controller = new AbortController();
+
+    const promise = commitGroupOffsets(kafka, {
+      ...baseArgs, admin, signal: controller.signal, leaveGraceMs: 50,
+    });
+    await flush();
+    controller.abort();
+
+    await expect(promise).rejects.toMatchObject({ commitState: 'unknown' });
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(admin.fetchOffsets).not.toHaveBeenCalled();
+  });
+
+  test('reports a cancellation, not a timeout, when timeoutMs elapses while leaving', async () => {
+    const { kafka, admin, consumer } = createFakeKafka();
+    consumer.run.mockImplementation(() => new Promise(() => {}));
+    const controller = new AbortController();
+
+    const promise = commitGroupOffsets(kafka, {
+      ...baseArgs, admin, signal: controller.signal, timeoutMs: 100, leaveGraceMs: 200,
+    });
     await flush();
     controller.abort();
 
     await expect(promise).rejects.toThrow('Start cancelled by stop request');
-    expect(consumer.disconnect).toHaveBeenCalledTimes(0);
-    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
-
-    rejectRun(new Error('join failed'));
-    await flush();
-
-    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
-    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
   });
 
   test('rejects without creating a consumer when signal is already aborted', async () => {
@@ -369,7 +457,9 @@ describe('commitGroupOffsets', () => {
     const controller = new AbortController();
     consumer.disconnect.mockImplementation(() => new Promise(() => {}));
 
-    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+    const promise = commitGroupOffsets(kafka, {
+      ...baseArgs, admin, signal: controller.signal, leaveGraceMs: 10,
+    });
     await flush();
     expect(consumer.commitOffsets).toHaveBeenCalledTimes(1);
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
@@ -409,7 +499,10 @@ describe('commitGroupOffsets', () => {
 
     controller.abort();
 
-    await expect(promise).rejects.toThrow('Start cancelled by stop request');
+    await expect(promise).rejects.toMatchObject({
+      message: 'Start cancelled by stop request',
+      commitState: 'saved',
+    });
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
   });
 
