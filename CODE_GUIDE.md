@@ -86,6 +86,7 @@ kafka-bridge/
 ├── app.js             # Express 앱 조립 (API 라우트 전부 여기 있음)
 ├── jobManager.js      # 작업별 KafkaBridge, 시작/중지/현황/로그(300줄) 관리
 ├── groupOffsets.js    # 그룹 시작 위치 저장(취소·시간 초과 지원)
+├── kafkaErrors.js     # 토픽 권한 오류 안내 변환
 ├── jobStore.js        # config.json(버전 2) 읽기, 검사, 저장, 비밀번호 마스킹
 ├── bridge.js          # 핵심 로직: A 클러스터 소비 → B 클러스터 전송
 ├── metrics.js         # 초당 전달과 15분 기록 계산
@@ -96,11 +97,14 @@ kafka-bridge/
 ├── config.json        # 저장된 설정 (git에는 안 올라감, 로컬에만 생김)
 ├── __mocks__/kafkajs.js  # 테스트용 카프카 가짜(mock) 구현
 ├── test/
-│   ├── bridge.test.js     # bridge.js 테스트
-│   ├── jobStore.test.js   # jobStore.js 테스트
-│   ├── jobManager.test.js # jobManager.js 테스트
-│   ├── metrics.test.js    # metrics.js 테스트
-│   └── app.test.js        # app.js(API) 테스트
+│   ├── bridge.test.js           # bridge.js 테스트
+│   ├── bridge.lifecycle.test.js # bridge.js 수명 주기 테스트
+│   ├── groupOffsets.test.js     # groupOffsets.js 테스트
+│   ├── kafkaErrors.test.js      # kafkaErrors.js 테스트
+│   ├── jobStore.test.js         # jobStore.js 테스트
+│   ├── jobManager.test.js       # jobManager.js 테스트
+│   ├── metrics.test.js          # metrics.js 테스트
+│   └── app.test.js              # app.js(API) 테스트
 └── continuous-producer.js # 부하 테스트용 스크립트 (테스트 대상 코드 아님)
 ```
 
@@ -170,7 +174,15 @@ async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale
 
 메시지를 역직렬화(JSON 파싱 등)하지 않고 `key`/`value`/`headers`를 받은 그대로 전달한다 — 이게 어떤 포맷(JSON, Avro, 순수 바이트 등)이든 그대로 통과시킬 수 있는 이유.
 
-`stop()`은 반대로 consumer와 producer의 연결을 끊는다(`disconnectClients`). 하나가 끊기다 실패해도 나머지는 계속 끊는다. `start()`가 아직 진행 중일 때 `stop()`이 호출되면, start가 끝나기를 기다렸다가 끊는다(그래서 "중지했는데 running이 되는" 문제가 없다).
+`stop()`은 반대로 consumer와 producer의 연결을 끊는다(`disconnectClients`). 하나가 끊기다 실패해도 나머지는 계속 끊는다. `start()`가 아직 진행 중일 때 `stop()`이 호출되면, 연결과 조회는 바로 취소하고(늦게 이어진 연결은 뒤에서 닫는다) 그룹 참여는 자리를 제대로 비우도록 최대 5초(`joinGraceMs`) 기다린 뒤 끊는다(그래서 "중지했는데 running이 되는" 문제가 없다).
+
+### `groupOffsets.js`, `kafkaErrors.js` — 시작 위치 저장과 권한 안내
+
+- `groupOffsets.js`의 `commitGroupOffsets`는 kafkajs의 `setOffsets`가 안쪽 오류를 제대로 알려 주지 않는 문제를 피하기 위해, 멈춰 둔(pause) 임시 소비자가 그룹에 참여해 파티션별 시작 위치를 한 번에 저장한 뒤 연결된 `admin`으로 다시 읽어 실제로 저장됐는지 확인한다.
+- 저장과 확인 과정에는 `signal`(중지 신호)과 기본 60초(`timeoutMs`) 시간 제한을 적용한다. 그룹에 참여한 뒤 중지하면 자리를 비우고 끝내며, 응답이 없으면 최대 5초(`leaveGraceMs`)만 기다린다. 저장이 막혀 있으면 그 시간의 80%까지만 기다리고 그룹에서 나가 재시도를 멈춘다. 이미 보낸 저장 요청은 취소할 수 없으므로, 중지나 실패로 끝났을 때 위치가 옮겨졌거나 결과를 알 수 없으면 오류의 `commitState`로 알리고, 브릿지가 실행되기 전에 시작이 끝나면(저장 성공 뒤의 연결 실패나 중지 포함) `bridge.js`가 로그에 경고를 남긴다.
+- 코디네이터 오류로 다시 시도할 때도 처음 조회한 "최신" 위치(`position.latest`)와 그룹에 저장돼 있던 위치(`position.committed`)를 쓴다. 다시 조회하면 그 사이에 들어온 메시지를 건너뛰거나, 실패한 시도가 저장한 위치를 원래 위치로 착각해 삭제 경고와 속도 제한이 빠진다.
+- `kafkaErrors.js`의 `withTopicGuide`는 오류와 `cause`(최대 5단계)를 따라가며 `TOPIC_AUTHORIZATION_FAILED`를 찾으면, A(읽기)/B(쓰기)에 맞는 한국어 안내 `Error`(`isTopicGuide: true`, `cause`는 원래 오류)로 감싸 돌려준다.
+- 이미 `isTopicGuide`가 `true`이거나 해당 없는 오류, `null` 입력은 던지지 않고 그대로 돌려준다.
 
 ### 3.2 `jobStore.js` — 설정 파일 관리
 

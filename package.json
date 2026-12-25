@@ -24,7 +24,8 @@
       "metrics.js",
       "jobStore.js",
       "jobManager.js",
-      "groupOffsets.js"
+      "groupOffsets.js",
+      "kafkaErrors.js"
     ],
     "coverageThreshold": {
       "global": {

@@ -32,7 +32,7 @@ npm start
 |---|---|---|
 | `PORT` | `3000` | 웹 UI 포트 |
 | `HOST` | `127.0.0.1` | 바인딩 주소. 기본은 로컬에서만 접속 가능. 다른 PC에서 접속하려면 `0.0.0.0` (이 경우 아래 인증 설정 필수) |
-| `BRIDGE_USERNAME` / `BRIDGE_PASSWORD` | (없음) | 둘 다 설정하면 웹 UI/API 전체에 HTTP Basic 인증 적용 |
+| `BRIDGE_USERNAME` / `BRIDGE_PASSWORD` | (없음) | 둘 다 설정하면 웹 UI/API 전체에 HTTP Basic 인증 적용(하나만 설정하면 서버가 켜지지 않음) |
 | `BRIDGE_AUTO_START` | (없음) | `true`면 자동 시작이 켜진 작업(옛 설정에서 옮겨 온 작업)만 시작. 기본은 꺼짐 |
 | `BRIDGE_CONFIG` | `./config.json` | 설정 파일 경로 |
 
@@ -53,7 +53,7 @@ pm2 save
 
 ## 테스트
 
-실제 카프카 클러스터 없이 `kafkajs`를 목(mock) 처리해서 동작을 검증한다. `bridge.js`(브릿지 로직)와 `app.js`(Express API)를 대상으로 하며, 커버리지 임계값(문/브랜치/함수/라인 90% 이상)을 만족하지 못하면 `test:coverage`가 실패한다.
+실제 카프카 클러스터 없이 `kafkajs`를 목(mock) 처리해서 동작을 검증한다. 서버 모듈 전체(`bridge.js`, `groupOffsets.js`, `kafkaErrors.js`, `jobManager.js`, `jobStore.js`, `metrics.js`, `app.js`)를 대상으로 하며, 커버리지 임계값(문/브랜치/함수/라인 90% 이상)을 만족하지 못하면 `test:coverage`가 실패한다.
 
 ```bash
 npm test              # 전체 테스트 실행
@@ -102,7 +102,7 @@ node continuous-producer.js
 
 - **메시지 처리 방식**: 페이로드를 역직렬화하지 않고 key/value/headers를 바이트 그대로 전달(pass-through). Java 직렬화, Spring Kafka `JsonSerializer`(`__TypeId__` 헤더 포함) 등 대부분의 포맷은 그대로 통과한다. 단, Avro/Protobuf + Schema Registry를 쓰고 A/B가 서로 다른 레지스트리를 쓰는 경우에는 스키마 ID가 안 맞을 수 있어 별도 변환 로직이 필요하다.
 - **처리량**: kafkajs `eachBatch`로 컨슈머가 가져온 배치를 최대 500건씩 묶어 한 번의 `producer.send`로 보낸다. 묶음 전송이 성공할 때마다 오프셋을 확정하고 하트비트를 보낸다. 로컬 단일 브로커 테스트에서 3만 건 기준 약 4,400 msg/s(건별 전송) → 약 9만 msg/s로 개선됐다(실제 수치는 네트워크·브로커·메시지 크기에 따라 다름). 파티션 순서는 그대로 유지된다.
-- **보안**: 웹 UI는 기본적으로 `127.0.0.1`에만 열린다. 외부에 열 때는 반드시 `BRIDGE_USERNAME`/`BRIDGE_PASSWORD`로 인증을 켤 것(HTTPS가 필요하면 nginx 등 리버스 프록시 뒤에 둘 것). SASL 비밀번호는 `config.json`에 평문으로 저장되지만 파일 권한은 자동으로 `600`으로 설정되며, API(`GET /api/clusters`)는 비밀번호를 절대 응답하지 않는다(`hasPassword` 플래그만 반환). 화면에서 비밀번호 칸을 비워두고 저장하면 기존 비밀번호가 유지된다.
+- **보안**: 웹 UI는 기본적으로 `127.0.0.1`에만 열린다. 외부에 열 때는 반드시 `BRIDGE_USERNAME`/`BRIDGE_PASSWORD`를 둘 다 설정해 인증을 켤 것(하나만 넣으면 서버가 켜지지 않으며, HTTPS가 필요하면 nginx 등 리버스 프록시 뒤에 둘 것). SASL 비밀번호는 `config.json`에 평문으로 저장되지만 파일 권한은 자동으로 `600`으로 설정되며, API(`GET /api/clusters`)는 비밀번호를 절대 응답하지 않는다(`hasPassword` 플래그만 반환). 화면에서 비밀번호 칸을 비워두고 저장하면 기존 비밀번호가 유지되지만, 주소를 더하거나 아이디를 바꾸면 다시 입력해야 한다.
 - **시작 위치** (Source 설정, 화면에서 **시작** 버튼을 누를 때만 적용):
   | 선택 | 동작 |
   |---|---|

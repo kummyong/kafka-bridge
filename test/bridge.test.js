@@ -826,18 +826,19 @@ describe('KafkaBridge', () => {
     await startPromise;
 
     expect(bridge.status).toBe('stopped');
-    expect(__consumerInstances[0].disconnect).toHaveBeenCalledTimes(1);
-    expect(__producerInstances[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(__consumerInstances).toHaveLength(0);
+    expect(__producerInstances[0].disconnect).toHaveBeenCalled();
   });
 
-  test('stop() called during a failing start leaves the bridge stopped', async () => {
-    __setNextConsumerConnectError(new Error('consumer conn fail'));
+  test('stop() during a start whose connect fails cancels cleanly', async () => {
+    __setNextProducerConnectError(new Error('producer conn fail'));
     const startPromise = bridge.start(baseConfig);
 
     await bridge.stop();
-    await expect(startPromise).rejects.toThrow('consumer conn fail');
+    await expect(startPromise).resolves.toBeUndefined();
 
     expect(bridge.status).toBe('stopped');
+    expect(bridge.lastError).toBeNull();
   });
 
   test('start() retries prepareGroupOffsets on transient coordinator error type and succeeds', async () => {

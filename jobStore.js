@@ -432,8 +432,8 @@ class JobStore {
       throw createError('대상 클러스터의 브로커 주소를 1개 이상 입력해야 합니다.', 400);
     }
 
-    this._applyPasswordRule(nextSource, data.clusters.source);
-    this._applyPasswordRule(nextTarget, data.clusters.target);
+    this._applyPasswordRule(nextSource, data.clusters.source, 'A 운영');
+    this._applyPasswordRule(nextTarget, data.clusters.target, 'B 받는 쪽');
 
     data.clusters = {
       source: nextSource,
@@ -448,11 +448,22 @@ class JobStore {
     };
   }
 
-  _applyPasswordRule(nextCluster, prevCluster) {
+  _applyPasswordRule(nextCluster, prevCluster, label) {
     if (nextCluster.sasl.mechanism === 'none') {
       nextCluster.sasl.password = '';
     } else if (nextCluster.sasl.password === '' && prevCluster && prevCluster.sasl) {
-      nextCluster.sasl.password = prevCluster.sasl.password || '';
+      const prevPassword = prevCluster.sasl.password || '';
+      if (prevPassword) {
+        const prevBrokers = new Set(
+          (Array.isArray(prevCluster.brokers) ? prevCluster.brokers : []).map((b) => String(b).toLowerCase())
+        );
+        const addedBroker = nextCluster.brokers.some((b) => !prevBrokers.has(String(b).toLowerCase()));
+        const usernameChanged = (nextCluster.sasl.username || '') !== (prevCluster.sasl.username || '');
+        if (addedBroker || usernameChanged) {
+          throw createError(`${label}의 주소나 아이디가 바뀌었습니다. 비밀번호를 다시 입력하세요.`, 400);
+        }
+      }
+      nextCluster.sasl.password = prevPassword;
     }
   }
 
