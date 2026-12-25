@@ -23,7 +23,8 @@
       "app.js",
       "metrics.js",
       "jobStore.js",
-      "jobManager.js"
+      "jobManager.js",
+      "groupOffsets.js"
     ],
     "coverageThreshold": {
       "global": {

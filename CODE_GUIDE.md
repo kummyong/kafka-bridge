@@ -85,6 +85,7 @@ kafka-bridge/
 ├── server.js          # 진입점: 실제 서버를 켜는 파일 (npm start가 실행하는 파일)
 ├── app.js             # Express 앱 조립 (API 라우트 전부 여기 있음)
 ├── jobManager.js      # 작업별 KafkaBridge, 시작/중지/현황/로그(300줄) 관리
+├── groupOffsets.js    # 그룹 시작 위치 저장(취소·시간 초과 지원)
 ├── jobStore.js        # config.json(버전 2) 읽기, 검사, 저장, 비밀번호 마스킹
 ├── bridge.js          # 핵심 로직: A 클러스터 소비 → B 클러스터 전송
 ├── metrics.js         # 초당 전달과 15분 기록 계산
