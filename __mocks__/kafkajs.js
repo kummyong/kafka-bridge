@@ -61,8 +61,9 @@ function createProducer() {
   return producer;
 }
 
-function createConsumer() {
+function createConsumer(options) {
   const consumer = {
+    options,
     connect: jest.fn(() => {
       if (nextConsumerConnectError) {
         const err = nextConsumerConnectError;
@@ -98,8 +99,8 @@ class Kafka {
     return createProducer();
   }
 
-  consumer() {
-    return createConsumer();
+  consumer(options) {
+    return createConsumer(options);
   }
 
   admin() {

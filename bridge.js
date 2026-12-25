@@ -152,8 +152,9 @@ class KafkaBridge extends EventEmitter {
       const sourceKafka = new Kafka(buildKafkaConfig(source));
       const targetKafka = new Kafka(buildKafkaConfig(target));
 
-      this.producer = targetKafka.producer();
-      await this.producer.connect();
+      const producer = targetKafka.producer();
+      this.producer = producer;
+      await producer.connect();
       this.metrics.setConnection('target', 'connected');
       this.log(`Connected producer to target cluster (${target.brokers.join(', ')})`);
 
@@ -186,17 +187,34 @@ class KafkaBridge extends EventEmitter {
         }
       }
 
-      this.consumer = sourceKafka.consumer({ groupId });
-      this.consumer.on(this.consumer.events.CRASH, ({ payload }) => this.handleCrash(payload));
-      this.consumer.on(this.consumer.events.GROUP_JOIN, () => this.metrics.setConnection('source', 'connected'));
-      await this.consumer.connect();
+      const consumer = sourceKafka.consumer({
+        groupId,
+        // Passing `retry` replaces kafkajs defaults, so preserve `retries: 5` explicitly.
+        retry: {
+          retries: 5,
+          restartOnFailure: async () => this.consumer === consumer,
+        },
+      });
+      this.consumer = consumer;
+      consumer.on(consumer.events.CRASH, ({ payload }) => {
+        if (this.consumer !== consumer) return;
+        this.handleCrash(payload);
+      });
+      consumer.on(consumer.events.GROUP_JOIN, () => {
+        if (this.consumer !== consumer) return;
+        this.metrics.setConnection('source', 'connected');
+      });
+      await consumer.connect();
       this.metrics.setConnection('source', 'connected');
-      await this.consumer.subscribe({ topic: source.topic, fromBeginning: startFrom === 'earliest' });
+      await consumer.subscribe({ topic: source.topic, fromBeginning: startFrom === 'earliest' });
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
 
-      await this.consumer.run({
+      await consumer.run({
         eachBatchAutoResolve: false,
-        eachBatch: (payload) => this.forwardBatch(target, payload),
+        eachBatch: async (payload) => {
+          if (this.consumer !== consumer) return;
+          await this.forwardBatch(producer, target, payload);
+        },
       });
 
       if (this.stopRequested) {
@@ -269,7 +287,7 @@ class KafkaBridge extends EventEmitter {
     }
   }
 
-  async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
+  async forwardBatch(producer, target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
     this.metrics.setConnection('source', 'connected');
     if (batch.messages.length > 0) {
       this.metrics.recordBatch(batch.partition, batch.highWatermark, batch.messages[0].offset);
@@ -290,7 +308,7 @@ class KafkaBridge extends EventEmitter {
       }));
 
       try {
-        await this.producer.send({
+        await producer.send({
           topic: target.topic,
           messages: chunk.map((message) => toOutgoing(message, batch.partition, target)),
         });

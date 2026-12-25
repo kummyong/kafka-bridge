@@ -522,6 +522,68 @@ describe('KafkaBridge', () => {
     expect(bridge.lastError).toBe('weird');
   });
 
+  test('configures consumer retry with retries: 5 and restartOnFailure tied to active consumer', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+
+    expect(consumer.options.retry.retries).toBe(5);
+    await expect(consumer.options.retry.restartOnFailure(new Error('fail'))).resolves.toBe(true);
+
+    const stopPromise = bridge.stop();
+    await expect(consumer.options.retry.restartOnFailure(new Error('fail'))).resolves.toBe(false);
+    await stopPromise;
+    await expect(consumer.options.retry.restartOnFailure(new Error('fail'))).resolves.toBe(false);
+  });
+
+  test('ignores CRASH and GROUP_JOIN events from a stale consumer after stop()', async () => {
+    await bridge.start(baseConfig);
+    const oldConsumer = __consumerInstances[0];
+    await bridge.stop();
+
+    const errorBefore = bridge.lastError;
+    const connectionsBefore = { ...bridge.metrics.connections };
+
+    oldConsumer.emit('consumer.crash', { error: new Error('late restartable'), restart: true });
+    expect(bridge.status).toBe('stopped');
+    expect(bridge.lastError).toBe(errorBefore);
+    expect(bridge.metrics.connections).toEqual(connectionsBefore);
+
+    oldConsumer.emit('consumer.crash', { error: new Error('late fatal'), restart: false });
+    await new Promise((r) => setImmediate(r));
+    expect(bridge.status).toBe('stopped');
+    expect(bridge.lastError).toBe(errorBefore);
+    expect(bridge.metrics.connections).toEqual(connectionsBefore);
+
+    oldConsumer.emit('consumer.group_join', {});
+    expect(bridge.status).toBe('stopped');
+    expect(bridge.lastError).toBe(errorBefore);
+    expect(bridge.metrics.connections).toEqual(connectionsBefore);
+  });
+
+  test('ignores eachBatch and CRASH from a stale consumer after stop and restart', async () => {
+    await bridge.start(baseConfig);
+    const oldConsumer = __consumerInstances[0];
+    const oldProducer = __producerInstances[0];
+
+    await bridge.stop();
+    await bridge.start(baseConfig);
+    const newProducer = __producerInstances[1];
+
+    const { promise, resolveOffset } = deliver(oldConsumer, 0, [
+      msg(1, 'order-1', '{"a":1}'),
+    ]);
+    await promise;
+
+    expect(oldProducer.send).not.toHaveBeenCalled();
+    expect(newProducer.send).not.toHaveBeenCalled();
+    expect(resolveOffset).not.toHaveBeenCalled();
+    expect(bridge.stats.consumed).toBe(0);
+
+    oldConsumer.emit('consumer.crash', { error: new Error('old fatal'), restart: false });
+    await new Promise((r) => setImmediate(r));
+    expect(bridge.status).toBe('running');
+  });
+
   test('stop() called during start waits for start to finish, then stops', async () => {
     const startPromise = bridge.start(baseConfig);
     expect(bridge.status).toBe('starting');
