@@ -516,6 +516,207 @@ describe('KafkaBridge', () => {
     expect(bridge.status).toBe('running');
   });
 
+  describe('catch-up rate limit', () => {
+    function installFakeClock(targetBridge, startTime = 0) {
+      let now = startTime;
+      const sleeps = [];
+      targetBridge.now = () => now;
+      targetBridge.sleep = jest.fn(async (ms) => {
+        sleeps.push(ms);
+        now += ms;
+      });
+      return {
+        getNow: () => now,
+        sleeps,
+      };
+    }
+
+    function makeMessages(startOffset, count) {
+      return Array.from({ length: count }, (_, idx) =>
+        msg(startOffset + idx, `k-${startOffset + idx}`, `v-${startOffset + idx}`)
+      );
+    }
+
+    function countReleaseLogs(logs) {
+      return logs.filter((line) =>
+        line.includes('Caught up with existing messages; rate limit removed')
+      ).length;
+    }
+
+    test('throttles earliest catch-up to limit per second with short sleeps and heartbeats', async () => {
+      const logs = [];
+      bridge.on('log', (line) => logs.push(line));
+      const clock = installFakeClock(bridge, 0);
+
+      await bridge.start(baseConfig, {
+        startFrom: 'earliest',
+        catchUpLimit: 10,
+      });
+
+      const consumer = __consumerInstances.at(-1);
+      const producer = __producerInstances.at(-1);
+      const { promise, heartbeat } = deliver(consumer, 0, makeMessages(0, 30));
+      await promise;
+
+      expect(producer.send).toHaveBeenCalledTimes(3);
+      for (const [call] of producer.send.mock.calls) {
+        expect(call.messages).toHaveLength(10);
+      }
+      expect(clock.getNow()).toBe(2000);
+      expect(clock.sleeps.length).toBeGreaterThan(0);
+      expect(Math.max(...clock.sleeps)).toBeLessThanOrEqual(200);
+      expect(heartbeat.mock.calls.length).toBeGreaterThan(3);
+
+      await bridge.stop();
+    });
+
+    test('removes rate limit and logs once after forwarding through target high offset', async () => {
+      const logs = [];
+      bridge.on('log', (line) => logs.push(line));
+      installFakeClock(bridge, 0);
+
+      await bridge.start(baseConfig, {
+        startFrom: 'earliest',
+        catchUpLimit: 10,
+      });
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+
+      const consumer = __consumerInstances.at(-1);
+      await deliver(consumer, 0, makeMessages(0, 99)).promise;
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+      expect(countReleaseLogs(logs)).toBe(0);
+
+      await deliver(consumer, 0, [msg(99, 'k-99', 'v-99')]).promise;
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+      expect(countReleaseLogs(logs)).toBe(1);
+
+      bridge.sleep.mockClear();
+      await deliver(consumer, 0, makeMessages(100, 15)).promise;
+
+      expect(bridge.sleep).not.toHaveBeenCalled();
+
+      await bridge.stop();
+    });
+
+    test('keeps rate limit until all partitions catch up', async () => {
+      __setTopicPartitions('orders', 2);
+      const logs = [];
+      bridge.on('log', (line) => logs.push(line));
+      installFakeClock(bridge, 0);
+
+      await bridge.start(baseConfig, {
+        startFrom: 'earliest',
+        catchUpLimit: 10,
+      });
+
+      const consumer = __consumerInstances.at(-1);
+      await deliver(consumer, 0, [msg(99, 'p0', 'done')]).promise;
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+      expect(countReleaseLogs(logs)).toBe(0);
+
+      await deliver(consumer, 1, [msg(99, 'p1', 'almost')]).promise;
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+      expect(countReleaseLogs(logs)).toBe(0);
+
+      await deliver(consumer, 1, [msg(100, 'p1', 'done')]).promise;
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+      expect(countReleaseLogs(logs)).toBe(1);
+
+      await bridge.stop();
+    });
+
+    test('stops without sending or resolving offset when isRunning becomes false while waiting', async () => {
+      let now = 0;
+      let running = true;
+      bridge.now = () => now;
+      bridge.sleep = jest.fn(async (ms) => {
+        now += ms;
+        running = false;
+      });
+
+      await bridge.start(baseConfig, {
+        startFrom: 'earliest',
+        catchUpLimit: 10,
+      });
+
+      const consumer = __consumerInstances.at(-1);
+      const producer = __producerInstances.at(-1);
+      await deliver(consumer, 0, makeMessages(0, 10)).promise;
+
+      producer.send.mockClear();
+      const resolveOffset = jest.fn();
+      const heartbeat = jest.fn().mockResolvedValue(undefined);
+
+      await consumer.eachBatch({
+        batch: { topic: 'orders', partition: 0, messages: [msg(10, 'k-10', 'v-10')] },
+        resolveOffset,
+        heartbeat,
+        isRunning: () => running,
+        isStale: () => false,
+      });
+
+      expect(bridge.sleep).toHaveBeenCalled();
+      expect(producer.send).not.toHaveBeenCalled();
+      expect(resolveOffset).not.toHaveBeenCalled();
+
+      await bridge.stop();
+    });
+
+    test.each([
+      { startFrom: 'resume', catchUpLimit: 10 },
+      { startFrom: 'latest', catchUpLimit: 10 },
+      { startFrom: 'earliest', catchUpLimit: 0 },
+    ])('does not sleep for startFrom=$startFrom with catchUpLimit=$catchUpLimit', async ({ startFrom, catchUpLimit }) => {
+      installFakeClock(bridge, 0);
+
+      await bridge.start(baseConfig, {
+        startFrom,
+        catchUpLimit,
+      });
+
+      const consumer = __consumerInstances.at(-1);
+      await deliver(consumer, 0, makeMessages(0, 25)).promise;
+
+      expect(bridge.sleep).not.toHaveBeenCalled();
+      expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+
+      await bridge.stop();
+    });
+
+    test('clears previous catch-up limit after stop and restart with resume', async () => {
+      installFakeClock(bridge, 0);
+
+      await bridge.start(baseConfig, {
+        startFrom: 'earliest',
+        catchUpLimit: 10,
+      });
+
+      const consumer1 = __consumerInstances.at(-1);
+      await deliver(consumer1, 0, makeMessages(0, 10)).promise;
+      expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+
+      await bridge.stop();
+      bridge.sleep.mockClear();
+
+      await bridge.start(baseConfig, {
+        startFrom: 'resume',
+      });
+
+      expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+      const consumer2 = __consumerInstances.at(-1);
+      await deliver(consumer2, 0, makeMessages(10, 15)).promise;
+      expect(bridge.sleep).not.toHaveBeenCalled();
+
+      await bridge.stop();
+    });
+  });
+
   test('handles a crash payload whose error is not an Error instance', async () => {
     await bridge.start(baseConfig);
     __consumerInstances[0].emit('consumer.crash', { error: 'weird', restart: true });

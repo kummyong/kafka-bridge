@@ -73,6 +73,11 @@ class KafkaBridge extends EventEmitter {
     this.stopRequested = false;
     this.coordinatorRetryDelayMs = 1000;
     this.metrics = new BridgeMetrics();
+    this.now = Date.now;
+    this.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    this.catchUpLimit = 0;
+    this.catchUpTargets = new Map();
+    this.nextSendAt = 0;
   }
 
   log(message) {
@@ -109,6 +114,20 @@ class KafkaBridge extends EventEmitter {
       lastError: this.lastError,
       ...snapshot,
       connections,
+      catchUp: this.getCatchUpState(),
+    };
+  }
+
+  getCatchUpState() {
+    const hasLimit = this.catchUpLimit > 0 && this.catchUpTargets.size > 0;
+    if (!hasLimit) {
+      return { active: false, limit: 0 };
+    }
+    const stoppedOrError =
+      this.status === 'stopped' || this.status === 'stopping' || this.status === 'error';
+    return {
+      active: !stoppedOrError,
+      limit: this.catchUpLimit,
     };
   }
 
@@ -132,8 +151,15 @@ class KafkaBridge extends EventEmitter {
     this.metrics.reset();
     this.recentMessages = [];
     this.stopRequested = false;
+    this.catchUpLimit = 0;
+    this.catchUpTargets = new Map();
+    this.nextSendAt = 0;
 
-    this.startPromise = this.doStart(config, options.startFrom || 'resume');
+    const rawLimit = options.catchUpLimit;
+    const requestedLimit =
+      typeof rawLimit === 'number' && Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : 0;
+
+    this.startPromise = this.doStart(config, options.startFrom || 'resume', requestedLimit);
     try {
       await this.startPromise;
     } finally {
@@ -141,7 +167,7 @@ class KafkaBridge extends EventEmitter {
     }
   }
 
-  async doStart(config, startFrom) {
+  async doStart(config, startFrom, requestedCatchUpLimit = 0) {
     const { source, target } = config;
     const groupId = source.groupId || 'kafka-bridge-group';
 
@@ -164,7 +190,23 @@ class KafkaBridge extends EventEmitter {
 
       for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
         try {
-          await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+          const offsets = await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+          if (startFrom === 'earliest' && requestedCatchUpLimit > 0 && Array.isArray(offsets)) {
+            const targets = new Map();
+            for (const { partition, low, high } of offsets) {
+              if (BigInt(low) < BigInt(high)) {
+                targets.set(partition, BigInt(high));
+              }
+            }
+            if (targets.size > 0) {
+              this.catchUpLimit = requestedCatchUpLimit;
+              this.catchUpTargets = targets;
+              this.nextSendAt = 0;
+              this.log(
+                `Rate limit ${requestedCatchUpLimit} msg/s until existing messages are forwarded`
+              );
+            }
+          }
           break;
         } catch (err) {
           const errType = [err && err.type, err && err.cause && err.cause.type]
@@ -282,9 +324,32 @@ class KafkaBridge extends EventEmitter {
           ? `Start position: resume group "${groupId}"; partitions without a committed offset pinned to latest (${summary})`
           : `Start position: moved group "${groupId}" to ${startFrom} offsets (${summary})`
       );
+      return offsets;
     } finally {
       await admin.disconnect();
     }
+  }
+
+  async waitForRateLimitSlot(count, limit, { heartbeat, isRunning, isStale }) {
+    let lastHeartbeatAt = this.now();
+    while (this.now() < this.nextSendAt) {
+      if (!isRunning() || isStale()) return false;
+      const now = this.now();
+      const remaining = this.nextSendAt - now;
+      if (remaining <= 0) break;
+      await this.sleep(Math.min(200, remaining));
+      if (!isRunning() || isStale()) return false;
+      const afterSleep = this.now();
+      if (afterSleep - lastHeartbeatAt >= 1000) {
+        await heartbeat();
+        lastHeartbeatAt = this.now();
+        if (!isRunning() || isStale()) return false;
+      }
+    }
+    if (!isRunning() || isStale()) return false;
+    const sendAt = this.now();
+    this.nextSendAt = Math.max(sendAt, this.nextSendAt) + (count / limit) * 1000;
+    return true;
   }
 
   async forwardBatch(producer, target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
@@ -292,9 +357,19 @@ class KafkaBridge extends EventEmitter {
     if (batch.messages.length > 0) {
       this.metrics.recordBatch(batch.partition, batch.highWatermark, batch.messages[0].offset);
     }
-    for (let i = 0; i < batch.messages.length; i += MAX_SEND_BATCH) {
+    for (let i = 0; i < batch.messages.length; ) {
       if (!isRunning() || isStale()) return;
-      const chunk = batch.messages.slice(i, i + MAX_SEND_BATCH);
+      const limit = this.catchUpLimit > 0 && this.catchUpTargets.size > 0 ? this.catchUpLimit : 0;
+      const chunkSize = limit > 0 ? Math.min(MAX_SEND_BATCH, limit) : MAX_SEND_BATCH;
+      const chunk = batch.messages.slice(i, i + chunkSize);
+      if (limit > 0) {
+        const ready = await this.waitForRateLimitSlot(chunk.length, limit, {
+          heartbeat,
+          isRunning,
+          isStale,
+        });
+        if (!ready) return;
+      }
       this.stats.consumed += chunk.length;
 
       // Only the newest few are ever shown in the UI, so only build previews for those.
@@ -338,7 +413,20 @@ class KafkaBridge extends EventEmitter {
         entry.status = 'forwarded';
         this.recordMessage(entry);
       });
-      resolveOffset(chunk[chunk.length - 1].offset);
+      const lastOffset = chunk[chunk.length - 1].offset;
+      resolveOffset(lastOffset);
+      if (limit > 0 && this.catchUpTargets.has(batch.partition)) {
+        const targetHigh = this.catchUpTargets.get(batch.partition);
+        if (BigInt(lastOffset) + 1n >= targetHigh) {
+          this.catchUpTargets.delete(batch.partition);
+          if (this.catchUpTargets.size === 0) {
+            this.catchUpLimit = 0;
+            this.nextSendAt = 0;
+            this.log('Caught up with existing messages; rate limit removed');
+          }
+        }
+      }
+      i += chunk.length;
       await heartbeat();
     }
   }

@@ -196,7 +196,8 @@ describe('JobStore load and legacy migration', () => {
         startFrom: 'earliest',
         preserveTimestamp: true,
         preservePartition: false,
-        autoStart: true
+        autoStart: true,
+        catchUpLimit: 1000
       }
     ]);
     expect(fs.readFileSync(configPath, 'utf8')).toBe(rawText);
@@ -333,7 +334,8 @@ describe('JobStore jobs CRUD and validation', () => {
       startFrom: 'resume',
       preserveTimestamp: false,
       preservePartition: false,
-      autoStart: true
+      autoStart: true,
+      catchUpLimit: 1000
     });
   });
 
@@ -345,6 +347,47 @@ describe('JobStore jobs CRUD and validation', () => {
     expect(() => store.createJob({ sourceTopic: 'a'.repeat(250), targetTopic: 'b' })).toThrow(expect.objectContaining({ status: 400 }));
     expect(() => store.createJob({ sourceTopic: 'a', targetTopic: 'b', name: 'n'.repeat(101) })).toThrow(expect.objectContaining({ status: 400 }));
     expect(() => store.createJob({ sourceTopic: 'a', targetTopic: 'b', groupId: 'g'.repeat(256) })).toThrow(expect.objectContaining({ status: 400 }));
+  });
+
+  test('validates catchUpLimit on create and update and allows partial updates', () => {
+    const zeroJob = store.createJob({
+      sourceTopic: 'catchup-zero',
+      targetTopic: 'catchup-zero-out',
+      catchUpLimit: 0
+    });
+    expect(zeroJob.catchUpLimit).toBe(0);
+
+    const customJob = store.createJob({
+      sourceTopic: 'catchup-custom',
+      targetTopic: 'catchup-custom-out',
+      groupId: 'catchup-grp',
+      startFrom: 'latest',
+      preserveTimestamp: true,
+      preservePartition: true,
+      autoStart: false,
+      catchUpLimit: 500
+    });
+    expect(customJob.catchUpLimit).toBe(500);
+
+    for (const invalid of [-1, 1.5, '10', 1000001, null]) {
+      expect(() =>
+        store.createJob({
+          sourceTopic: 'catchup-bad',
+          targetTopic: 'catchup-bad-out',
+          catchUpLimit: invalid
+        })
+      ).toThrow(expect.objectContaining({ status: 400 }));
+
+      expect(() => store.updateJob(customJob.id, { catchUpLimit: invalid })).toThrow(
+        expect.objectContaining({ status: 400 })
+      );
+    }
+
+    const updated = store.updateJob(customJob.id, { catchUpLimit: 0 });
+    expect(updated).toEqual({
+      ...customJob,
+      catchUpLimit: 0
+    });
   });
 
   test('rejects duplicate explicit groupId with 409 and suffixes auto-generated groupId on create and update', () => {
@@ -416,7 +459,8 @@ describe('JobStore jobs CRUD and validation', () => {
       startFrom: 'latest',
       preserveTimestamp: true,
       preservePartition: true,
-      autoStart: true
+      autoStart: true,
+      catchUpLimit: 1000
     });
   });
 

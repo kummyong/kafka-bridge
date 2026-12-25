@@ -134,6 +134,7 @@ class JobManager extends EventEmitter {
           lag: null,
           connections: { source: 'disconnected', target: 'disconnected' },
           recentRates: [],
+          catchUpActive: false,
         };
       }
       const metrics = entry.bridge.getMetrics();
@@ -153,6 +154,7 @@ class JobManager extends EventEmitter {
         lag: metrics.lag ?? null,
         connections: { ...metrics.connections },
         recentRates,
+        catchUpActive: Boolean(metrics.catchUp && metrics.catchUp.active),
       };
     });
   }
@@ -268,14 +270,20 @@ class JobManager extends EventEmitter {
       clusters = this._validateStartable(latestJob);
       const config = buildBridgeConfig(clusters, latestJob);
       const startFrom = startFromOverride || latestJob.startFrom;
-      const startPromise = entry.bridge.start(config, { startFrom });
+      const startPromise = entry.bridge.start(config, {
+        startFrom,
+        catchUpLimit: latestJob.catchUpLimit,
+      });
       await startPromise;
       return entry.bridge.getStatus();
     }
 
     const config = buildBridgeConfig(clusters, job);
     const startFrom = startFromOverride || job.startFrom;
-    const startPromise = entry.bridge.start(config, { startFrom });
+    const startPromise = entry.bridge.start(config, {
+      startFrom,
+      catchUpLimit: job.catchUpLimit,
+    });
     await startPromise;
     return entry.bridge.getStatus();
   }

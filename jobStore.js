@@ -84,6 +84,25 @@ function cloneCluster(cluster) {
   };
 }
 
+const DEFAULT_CATCH_UP_LIMIT = 1000;
+const MAX_CATCH_UP_LIMIT = 1000000;
+
+function isValidCatchUpLimit(val) {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= MAX_CATCH_UP_LIMIT;
+}
+
+function validateCatchUpLimit(rawLimit) {
+  if (rawLimit === undefined) return DEFAULT_CATCH_UP_LIMIT;
+  if (!isValidCatchUpLimit(rawLimit)) {
+    throw createError('초당 최대 건수는 0에서 1000000 사이의 정수여야 합니다.', 400);
+  }
+  return rawLimit;
+}
+
+function normalizeCatchUpLimit(rawLimit) {
+  return isValidCatchUpLimit(rawLimit) ? rawLimit : DEFAULT_CATCH_UP_LIMIT;
+}
+
 function cloneJob(job) {
   return {
     id: job.id,
@@ -92,6 +111,7 @@ function cloneJob(job) {
     targetTopic: job.targetTopic,
     groupId: job.groupId,
     startFrom: job.startFrom,
+    catchUpLimit: job.catchUpLimit,
     preserveTimestamp: job.preserveTimestamp,
     preservePartition: job.preservePartition,
     autoStart: job.autoStart,
@@ -151,6 +171,7 @@ function buildValidatedJob(id, raw, existingJobs) {
   }
 
   const startFrom = VALID_START_FROM.has(raw.startFrom) ? raw.startFrom : 'resume';
+  const catchUpLimit = validateCatchUpLimit(raw.catchUpLimit);
   const preserveTimestamp = raw.preserveTimestamp === true;
   const preservePartition = raw.preservePartition === true;
   const autoStart = raw.autoStart === true;
@@ -162,6 +183,7 @@ function buildValidatedJob(id, raw, existingJobs) {
     targetTopic,
     groupId,
     startFrom,
+    catchUpLimit,
     preserveTimestamp,
     preservePartition,
     autoStart,
@@ -210,6 +232,7 @@ function convertV1ToV2(v1) {
       targetTopic: tgtTopic,
       groupId,
       startFrom,
+      catchUpLimit: DEFAULT_CATCH_UP_LIMIT,
       preserveTimestamp: v1.target.preserveTimestamp === true,
       preservePartition: v1.target.preservePartition === true,
       autoStart: true,
@@ -242,6 +265,7 @@ function normalizeLoadedV2(parsed) {
       ? j.groupId.trim()
       : `kafka-bridge-${srcTopic}`;
     const startFrom = VALID_START_FROM.has(j.startFrom) ? j.startFrom : 'resume';
+    const catchUpLimit = normalizeCatchUpLimit(j.catchUpLimit);
     return {
       id: j.id,
       name,
@@ -249,6 +273,7 @@ function normalizeLoadedV2(parsed) {
       targetTopic: tgtTopic,
       groupId,
       startFrom,
+      catchUpLimit,
       preserveTimestamp: j.preserveTimestamp === true,
       preservePartition: j.preservePartition === true,
       autoStart: j.autoStart === true,
@@ -472,6 +497,7 @@ class JobStore {
       targetTopic: raw.targetTopic !== undefined ? raw.targetTopic : current.targetTopic,
       groupId: raw.groupId !== undefined ? raw.groupId : current.groupId,
       startFrom: raw.startFrom !== undefined ? raw.startFrom : current.startFrom,
+      catchUpLimit: raw.catchUpLimit !== undefined ? raw.catchUpLimit : current.catchUpLimit,
       preserveTimestamp: raw.preserveTimestamp !== undefined ? raw.preserveTimestamp : current.preserveTimestamp,
       preservePartition: raw.preservePartition !== undefined ? raw.preservePartition : current.preservePartition,
       autoStart: raw.autoStart !== undefined ? raw.autoStart : current.autoStart,

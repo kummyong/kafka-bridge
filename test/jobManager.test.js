@@ -53,6 +53,7 @@ function createFakeStore({ clusters = makeClusters(), jobs = [] } = {}) {
         targetTopic: raw.targetTopic || 'tgt',
         groupId: raw.groupId || 'grp',
         startFrom: raw.startFrom || 'latest',
+        catchUpLimit: raw.catchUpLimit ?? 1000,
         preserveTimestamp: Boolean(raw.preserveTimestamp),
         preservePartition: Boolean(raw.preservePartition),
         autoStart: Boolean(raw.autoStart),
@@ -240,6 +241,34 @@ test('listJobs keeps store order and merges runtime metrics', () => {
 
   b1.lag = null;
   expect(manager.listJobs()[0].lag).toBeNull();
+});
+
+test('start forwards startFrom and catchUpLimit and listJobs exposes catchUpActive', async () => {
+  const { manager, store, bridges, createBridge } = makeSetup();
+  const job = store.createJob({
+    sourceTopic: 'orders',
+    targetTopic: 'orders-out',
+    startFrom: 'earliest',
+    catchUpLimit: 500
+  });
+
+  await manager.start(job.id);
+  expect(createBridge).toHaveBeenCalledTimes(1);
+  expect(bridges[0].start).toHaveBeenCalledWith(expect.any(Object), {
+    startFrom: 'earliest',
+    catchUpLimit: 500
+  });
+
+  const baseGetMetrics = bridges[0].getMetrics.bind(bridges[0]);
+
+  bridges[0].getMetrics = () => ({ ...baseGetMetrics(), catchUp: { active: true } });
+  expect(manager.listJobs().find((j) => j.id === job.id).catchUpActive).toBe(true);
+
+  bridges[0].getMetrics = () => ({ ...baseGetMetrics(), catchUp: { active: false } });
+  expect(manager.listJobs().find((j) => j.id === job.id).catchUpActive).toBe(false);
+
+  bridges[0].getMetrics = () => ({ ...baseGetMetrics(), catchUp: undefined });
+  expect(manager.listJobs().find((j) => j.id === job.id).catchUpActive).toBe(false);
 });
 
 test('listJobs computes up to 24 finished recentRates rounded to 2 decimals', () => {

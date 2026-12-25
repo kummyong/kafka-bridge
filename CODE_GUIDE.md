@@ -133,7 +133,8 @@ class KafkaBridge extends EventEmitter {
 4. **시작 위치를 준비한다** (`prepareGroupOffsets`). 컨슈머가 그룹에 들어가기 전에 kafkajs의 admin API로 그룹의 커밋 오프셋을 정리한다.
    - `latest`/`earliest`: 모든 파티션을 토픽의 끝/처음으로 옮긴다.
    - `resume`: 이미 커밋된 파티션은 그대로 둔다. 커밋 기록이 없는 파티션만 지금의 끝 위치로 커밋해 둔다. 이렇게 하지 않으면 kafkajs는 기록 없는 파티션을 나중에 재시작할 때 "그때의 최신"으로 처리해서, 멈춰 있던 동안 그 파티션에 쌓인 메시지를 건너뛴다.
-   - 시작 위치는 `bridge.start(config, { startFrom })`의 두 번째 인자로 받는다. 작업의 **시작** 버튼(`POST /api/jobs/:id/start`)만 설정된 시작 위치를 넘기고, `server.js`의 자동 시작(`BRIDGE_AUTO_START=true`)은 `autoStart`가 켜진 작업만 항상 `resume`으로 시작한다.
+   - 시작 위치는 `bridge.start(config, { startFrom, catchUpLimit })`의 두 번째 인자로 받는다. 작업의 **시작** 버튼(`POST /api/jobs/:id/start`)만 설정된 시작 위치와 `catchUpLimit`을 넘기고, `server.js`의 자동 시작(`BRIDGE_AUTO_START=true`)은 `autoStart`가 켜진 작업만 항상 `resume`으로 시작한다.
+   - `earliest`일 때 `catchUpLimit`(기본 `1000`, `0`은 제한 없음)이 켜져 있으면 시작 시점의 파티션별 목표 오프셋을 기록해 두고, 따라잡을 때까지 초당 최대 건수를 지키도록 200ms씩 기다리며 `heartbeat()`를 보내 그룹에서 쫓겨나지 않게 한다. 모든 파티션이 목표 오프셋에 닿으면 제한이 풀린다(다른 시작 위치는 제한 없음).
 5. **소스(A) 쪽에 consumer(메시지 받는 역할)를 연결**하고 지정한 토픽을 구독한다.
 6. 컨슈머에 `CRASH` 이벤트 리스너를 단다(`handleCrash`). kafkajs가 컨슈머를 재시작하면 로그만 남기고, 재시작을 포기하면 상태를 `error`로 바꾸고 연결을 정리한다.
 7. `consumer.run({ eachBatch: ... })`로 "메시지 묶음이 도착할 때마다 실행할 함수"(`forwardBatch`)를 등록한다. 이게 이 프로그램의 심장부:
@@ -174,7 +175,7 @@ async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale
 
 `config.json`(버전 2: `clusters`, `jobs`)을 읽고, 검사하고, 저장하는 모듈.
 
-- 여러 작업이 같은 A/B 클러스터 한 쌍(`clusters`)을 쓰고, 작업별 설정(`name`, `sourceTopic`, `targetTopic`, `groupId`, `startFrom`, `preserveTimestamp`, `preservePartition`, `autoStart`)은 `jobs`에 담긴다.
+- 여러 작업이 같은 A/B 클러스터 한 쌍(`clusters`)을 쓰고, 작업별 설정(`name`, `sourceTopic`, `targetTopic`, `groupId`, `startFrom`, `catchUpLimit`, `preserveTimestamp`, `preservePartition`, `autoStart`)은 `jobs`에 담긴다.
 - 옛 형식(v1)은 메모리에서 첫 작업(`job-1`)으로 바꿔 읽고, 처음 저장할 때 원본을 `config.v1-backup.json`으로 남긴다.
 - `maskCluster`로 비밀번호를 가린 객체(`hasPassword` 플래그만 포함)를 만들어 API가 비밀번호를 내보내지 않게 한다.
 

@@ -315,7 +315,7 @@
     if (startVal === 'resume') {
       parts.push("처음 시작하는 작업은 그때부터 새로 들어오는 메시지만 전달합니다. 이미 쌓인 것도 보내려면 '처음부터'를 고르세요.");
     } else if (startVal === 'earliest') {
-      parts.push('시작할 때마다 이미 보낸 메시지도 다시 보냅니다.');
+      parts.push('시작할 때마다 이미 보낸 메시지도 다시 보냅니다. 쌓인 메시지를 따라잡을 때까지만 속도를 제한합니다. 0은 제한 없음입니다.');
     } else if (startVal === 'latest') {
       parts.push('멈춘 동안 쌓인 메시지는 건너뜁니다.');
     }
@@ -378,11 +378,14 @@
     const topicsDiv = document.createElement('div');
     topicsDiv.className = 'job-topics';
 
+    const groupDiv = document.createElement('div');
+    groupDiv.className = 'job-group';
+
     const errorDiv = document.createElement('div');
     errorDiv.className = 'job-error';
     errorDiv.hidden = true;
 
-    titleDiv.append(nameBtn, tagSpan, topicsDiv, errorDiv);
+    titleDiv.append(nameBtn, tagSpan, topicsDiv, groupDiv, errorDiv);
 
     const badge = document.createElement('span');
     badge.className = 'badge st-stopped';
@@ -430,6 +433,15 @@
     }
     const startLabel = createLabeledControl('시작 위치', optStart, false);
 
+    const optLimit = document.createElement('input');
+    optLimit.type = 'number';
+    optLimit.className = 'opt-limit';
+    optLimit.min = '0';
+    optLimit.max = '1000000';
+    optLimit.step = '1';
+    const limitLabel = document.createElement('label');
+    limitLabel.append(document.createTextNode('초당 최대 '), optLimit, document.createTextNode(' 건'));
+
     const optTimestamp = document.createElement('input');
     optTimestamp.type = 'checkbox';
     optTimestamp.className = 'opt-timestamp';
@@ -443,14 +455,14 @@
     const optEditBtn = document.createElement('button');
     optEditBtn.type = 'button';
     optEditBtn.className = 'opt-edit btn-plain';
-    optEditBtn.textContent = '이름·토픽 바꾸기';
+    optEditBtn.textContent = '이름·토픽·그룹 ID 바꾸기';
 
     const optDeleteBtn = document.createElement('button');
     optDeleteBtn.type = 'button';
     optDeleteBtn.className = 'opt-delete btn-plain';
     optDeleteBtn.textContent = '삭제';
 
-    optLine.append(startLabel, tsLabel, partLabel, optEditBtn, optDeleteBtn);
+    optLine.append(startLabel, limitLabel, tsLabel, partLabel, optEditBtn, optDeleteBtn);
 
     const optHint = document.createElement('p');
     optHint.className = 'opt-hint';
@@ -478,7 +490,7 @@
     const optGroup = document.createElement('input');
     optGroup.type = 'text';
     optGroup.className = 'opt-group';
-    const grpLabel = createLabeledControl('그룹', optGroup, false);
+    const grpLabel = createLabeledControl('그룹 ID', optGroup, false);
 
     const optSaveBtn = document.createElement('button');
     optSaveBtn.type = 'submit';
@@ -513,8 +525,25 @@
     optMsg.className = 'opt-msg';
     optMsg.setAttribute('role', 'alert');
 
+    const startConfirmDiv = document.createElement('div');
+    startConfirmDiv.className = 'job-start-confirm';
+    startConfirmDiv.hidden = true;
+
+    const startConfirmSpan = document.createElement('span');
+    const startConfirmOkBtn = document.createElement('button');
+    startConfirmOkBtn.type = 'button';
+    startConfirmOkBtn.className = 'btn-primary';
+    startConfirmOkBtn.textContent = '처음부터 시작';
+
+    const startConfirmCancelBtn = document.createElement('button');
+    startConfirmCancelBtn.type = 'button';
+    startConfirmCancelBtn.className = 'btn-plain';
+    startConfirmCancelBtn.textContent = '취소';
+
+    startConfirmDiv.append(startConfirmSpan, startConfirmOkBtn, startConfirmCancelBtn);
+
     optionsDiv.append(optLine, optHint, optForm, optConfirm, optMsg);
-    li.append(main, optionsDiv);
+    li.append(main, startConfirmDiv, optionsDiv);
 
     const entry = {
       id: jobId,
@@ -522,6 +551,7 @@
       nameBtn,
       tagSpan,
       topicsDiv,
+      groupDiv,
       errorDiv,
       badge,
       sparkSpan,
@@ -529,8 +559,14 @@
       lagSpan,
       actionBtn,
       gearBtn,
+      startConfirmDiv,
+      startConfirmSpan,
+      startConfirmOkBtn,
+      startConfirmCancelBtn,
       optionsDiv,
       optStart,
+      optLimit,
+      limitLabel,
       optTimestamp,
       optPartition,
       optEditBtn,
@@ -573,8 +609,57 @@
       }
     });
 
+    startConfirmCancelBtn.addEventListener('click', () => {
+      entry.startConfirmDiv.hidden = true;
+    });
+
+    startConfirmOkBtn.addEventListener('click', () => {
+      const job = jobs.find((j) => j.id === entry.id);
+      if (!job) {
+        entry.startConfirmDiv.hidden = true;
+        return;
+      }
+      const st = getEffectiveStatus(job);
+      if ((st !== 'stopped' && st !== 'error') || savingJobs.has(job.id)) {
+        return;
+      }
+      const currentPending = pendingActions.get(job.id);
+      if (currentPending && currentPending.mode === 'starting') {
+        return;
+      }
+      if (!checkClusterGuardBeforeStart()) {
+        return;
+      }
+      entry.startConfirmDiv.hidden = true;
+      startJobByUser(job);
+    });
+
     optStart.addEventListener('change', () => {
+      entry.limitLabel.hidden = entry.optStart.value !== 'earliest';
       handleQuickOptionChange(entry, 'startFrom', entry.optStart.value).catch(() => {});
+    });
+
+    optLimit.addEventListener('change', () => {
+      const job = jobs.find((j) => j.id === entry.id);
+      if (!job) return;
+      const prevLimit = getJobCatchUpLimit(job);
+      if (!isJobEditable(job)) {
+        entry.optLimit.value = String(prevLimit);
+        return;
+      }
+      const raw = entry.optLimit.value.trim();
+      if (!/^\d+$/.test(raw)) {
+        entry.optLimit.value = String(prevLimit);
+        entry.optMsg.textContent = '0에서 1000000 사이의 정수를 넣으세요. 0은 제한 없음입니다.';
+        return;
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 1000000) {
+        entry.optLimit.value = String(prevLimit);
+        entry.optMsg.textContent = '0에서 1000000 사이의 정수를 넣으세요. 0은 제한 없음입니다.';
+        return;
+      }
+      handleQuickOptionChange(entry, 'catchUpLimit', parsed).catch(() => {});
     });
 
     optTimestamp.addEventListener('change', () => {
@@ -613,9 +698,24 @@
     return entry;
   }
 
+  function getJobCatchUpLimit(job) {
+    return typeof job.catchUpLimit === 'number' && Number.isFinite(job.catchUpLimit)
+      ? job.catchUpLimit
+      : 1000;
+  }
+
+  function buildStartConfirmText(job) {
+    const limit = getJobCatchUpLimit(job);
+    if (limit === 0) {
+      return 'A에 쌓인 메시지를 처음부터 모두 다시 보냅니다. 속도 제한이 없습니다. 운영에 부담이 될 수 있습니다.';
+    }
+    return `A에 쌓인 메시지를 처음부터 모두 다시 보냅니다. 초당 ${formatInt(limit)}건으로 제한합니다.`;
+  }
+
   function updateRowLockState(entry, job) {
     const locked = !isJobEditable(job);
     entry.optStart.disabled = locked;
+    entry.optLimit.disabled = locked;
     entry.optTimestamp.disabled = locked;
     entry.optPartition.disabled = locked;
     entry.optEditBtn.disabled = locked;
@@ -648,8 +748,14 @@
     entry.topicsDiv.textContent = topicsText;
     entry.topicsDiv.hidden = displayName === topicsText;
 
+    entry.groupDiv.textContent = `그룹 ID: ${job.groupId ?? ''}`;
+
     const startFrom = job.startFrom || 'resume';
-    if (startFrom === 'latest') {
+    const catchUpLimit = getJobCatchUpLimit(job);
+    if (job.catchUpActive) {
+      entry.tagSpan.textContent = `처음부터 · 초당 ${formatInt(catchUpLimit)}건 제한 중`;
+      entry.tagSpan.hidden = false;
+    } else if (startFrom === 'latest') {
       entry.tagSpan.textContent = '최신부터';
       entry.tagSpan.hidden = false;
     } else if (startFrom === 'earliest') {
@@ -724,6 +830,9 @@
       if (active !== entry.optStart) {
         entry.optStart.value = startFrom;
       }
+      if (active !== entry.optLimit) {
+        entry.optLimit.value = String(catchUpLimit);
+      }
       if (active !== entry.optTimestamp) {
         entry.optTimestamp.checked = Boolean(job.preserveTimestamp);
       }
@@ -732,11 +841,21 @@
       }
     }
 
+    entry.limitLabel.hidden = entry.optStart.value !== 'earliest';
+
+    const canStartConfirm = (effectiveStatus === 'stopped' || effectiveStatus === 'error') && startFrom === 'earliest';
+    if (!canStartConfirm) {
+      entry.startConfirmDiv.hidden = true;
+    } else if (!entry.startConfirmDiv.hidden) {
+      entry.startConfirmSpan.textContent = buildStartConfirmText(job);
+    }
+
     updateRowLockState(entry, job);
     updateEntryHint(entry, job);
   }
 
   function renderJobsList() {
+    syncAddGroupAuto();
     const listEl = el('jobsList');
     const emptyEl = el('jobsEmpty');
     if (!listEl) return;
@@ -781,11 +900,14 @@
     if (!job) return;
 
     const prevStart = job.startFrom || 'resume';
+    const prevLimit = getJobCatchUpLimit(job);
     const prevTs = Boolean(job.preserveTimestamp);
     const prevPart = Boolean(job.preservePartition);
 
     if (!isJobEditable(job)) {
       entry.optStart.value = prevStart;
+      entry.optLimit.value = String(prevLimit);
+      entry.limitLabel.hidden = prevStart !== 'earliest';
       entry.optTimestamp.checked = prevTs;
       entry.optPartition.checked = prevPart;
       updateEntryHint(entry, job);
@@ -821,7 +943,10 @@
       savingJobs.delete(job.id);
       const cur = jobs.find((j) => j.id === entry.id);
       if (cur) {
-        entry.optStart.value = cur.startFrom || 'resume';
+        const curStart = cur.startFrom || 'resume';
+        entry.optStart.value = curStart;
+        entry.optLimit.value = String(getJobCatchUpLimit(cur));
+        entry.limitLabel.hidden = curStart !== 'earliest';
         entry.optTimestamp.checked = Boolean(cur.preserveTimestamp);
         entry.optPartition.checked = Boolean(cur.preservePartition);
         updateRowLockState(entry, cur);
@@ -1037,6 +1162,12 @@
       if (currentPending && currentPending.mode === 'starting') {
         return;
       }
+      if ((job.startFrom || 'resume') === 'earliest') {
+        entry.startConfirmSpan.textContent = buildStartConfirmText(job);
+        entry.startConfirmDiv.hidden = false;
+        entry.startConfirmCancelBtn.focus();
+        return;
+      }
       if (!checkClusterGuardBeforeStart()) {
         return;
       }
@@ -1159,10 +1290,36 @@
     return { sourceTopic, targetTopic };
   }
 
+  let addGroupManual = false;
+
+  function computeAutoGroupId(sourceTopic) {
+    const base = `kafka-bridge-${sourceTopic}`;
+    const used = new Set(jobs.map((j) => j.groupId).filter(Boolean));
+    if (!used.has(base)) return base;
+    let n = 2;
+    while (used.has(`${base}-${n}`)) {
+      n += 1;
+    }
+    return `${base}-${n}`;
+  }
+
+  function syncAddGroupAuto() {
+    const input = el('addInput');
+    const groupInput = el('addGroup');
+    const hint = el('addGroupHint');
+    if (!input || !groupInput) return;
+    if (hint) hint.hidden = !addGroupManual;
+    if (addGroupManual) return;
+    if (document.activeElement === groupInput && groupInput.value === '') return;
+    const parsed = parseTopicPair(input.value);
+    groupInput.value = parsed ? computeAutoGroupId(parsed.sourceTopic) : '';
+  }
+
   async function handleAddSubmit(e) {
     e.preventDefault();
     if (addInFlight) return;
     const input = el('addInput');
+    const groupInput = el('addGroup');
     const addMsg = el('addMsg');
     const addBtn = el('addBtn');
     if (!input) return;
@@ -1174,6 +1331,11 @@
       return;
     }
 
+    const payload = { sourceTopic: parsed.sourceTopic, targetTopic: parsed.targetTopic };
+    if (addGroupManual && groupInput) {
+      payload.groupId = groupInput.value.trim();
+    }
+
     if (addMsg) addMsg.textContent = '';
     addInFlight = true;
     if (addBtn) addBtn.disabled = true;
@@ -1183,7 +1345,7 @@
       const data = await apiRequest('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(parsed),
+        body: JSON.stringify(payload),
       });
       jobsMutationEpoch += 1;
       const created = data && data.job;
@@ -1196,9 +1358,12 @@
         }
       }
       input.value = '';
+      addGroupManual = false;
+      if (groupInput) groupInput.value = '';
+      syncAddGroupAuto();
       renderAllState();
       input.focus();
-      showMsg('추가했습니다. 시작을 눌러야 전달됩니다.', false);
+      showMsg('추가했습니다. "시작"을 누르면 그때부터 들어오는 메시지만 보냅니다.', false);
       refreshJobsAfterMutation();
     } catch (err) {
       if (addMsg) addMsg.textContent = err.message;
@@ -1307,7 +1472,7 @@
 
     const note = el('clusterLockNote');
     if (note) {
-      note.textContent = '실행 중에는 주소를 바꿀 수 없습니다';
+      note.textContent = '주소를 바꾸려면 작업을 모두 중지하세요';
       note.hidden = !runningLocked;
     }
 
@@ -1670,6 +1835,25 @@
     el('addInput')?.addEventListener('input', () => {
       const addMsg = el('addMsg');
       if (addMsg) addMsg.textContent = '';
+      syncAddGroupAuto();
+    });
+    el('addGroup')?.addEventListener('input', () => {
+      const addMsg = el('addMsg');
+      if (addMsg) addMsg.textContent = '';
+      const groupInput = el('addGroup');
+      if (groupInput && groupInput.value === '') {
+        addGroupManual = false;
+      } else {
+        addGroupManual = true;
+      }
+      syncAddGroupAuto();
+    });
+    el('addGroup')?.addEventListener('blur', () => {
+      const groupInput = el('addGroup');
+      if (groupInput && groupInput.value === '') {
+        addGroupManual = false;
+        syncAddGroupAuto();
+      }
     });
 
     el('backBtn')?.addEventListener('click', () => {
