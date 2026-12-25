@@ -2,6 +2,7 @@ const { Kafka, logLevel } = require('kafkajs');
 const EventEmitter = require('events');
 const BridgeMetrics = require('./metrics');
 const { commitGroupOffsets } = require('./groupOffsets');
+const { withTopicGuide } = require('./kafkaErrors');
 
 const MAX_RECENT_MESSAGES = 20;
 const MAX_PREVIEW_LENGTH = 500;
@@ -15,6 +16,7 @@ const COORDINATOR_RETRY_TYPES = [
   'NOT_COORDINATOR_FOR_GROUP',
   'GROUP_COORDINATOR_NOT_AVAILABLE',
   'GROUP_LOAD_IN_PROGRESS',
+  'REQUEST_TIMED_OUT',
 ];
 
 function toPreview(buffer) {
@@ -52,15 +54,11 @@ function toOutgoing(message, partition, target) {
   return out;
 }
 
-async function countPartitions(kafka, topic) {
-  const admin = kafka.admin();
-  await admin.connect();
+function disconnectInBackground(client) {
+  if (!client) return;
   try {
-    const { topics } = await admin.fetchTopicMetadata({ topics: [topic] });
-    return topics[0].partitions.length;
-  } finally {
-    await admin.disconnect();
-  }
+    Promise.resolve(client.disconnect()).catch(() => {});
+  } catch {}
 }
 
 class KafkaBridge extends EventEmitter {
@@ -69,12 +67,15 @@ class KafkaBridge extends EventEmitter {
     this.status = 'stopped'; // stopped | starting | running | stopping | error
     this.stats = { consumed: 0, produced: 0, errors: 0, startedAt: null };
     this.lastError = null;
+    this.sendErrors = new WeakSet();
     this.consumer = null;
     this.producer = null;
     this.recentMessages = [];
     this.startPromise = null;
     this.stopRequested = false;
     this.startAbort = null;
+    this.runId = 0;
+    this.topics = { source: null, target: null };
     this.coordinatorRetryDelayMs = 1000;
     this.metrics = new BridgeMetrics();
     this.now = Date.now;
@@ -150,7 +151,9 @@ class KafkaBridge extends EventEmitter {
     }
 
     this.status = 'starting';
+    this.runId += 1;
     this.lastError = null;
+    this.sendErrors = new WeakSet();
     this.stats = { consumed: 0, produced: 0, errors: 0, startedAt: null };
     this.metrics.reset();
     this.recentMessages = [];
@@ -172,9 +175,51 @@ class KafkaBridge extends EventEmitter {
     }
   }
 
+  startCancelled() {
+    if (!this.stopRequested) return false;
+    this.log('Start cancelled by stop request');
+    return true;
+  }
+
+  async cancellable(client, operation) {
+    const signal = this.startAbort && this.startAbort.signal;
+    const op = Promise.resolve(operation);
+    if (!signal) return op;
+
+    const cancel = () => {
+      if (this.producer === client) this.producer = null;
+      if (this.consumer === client) this.consumer = null;
+      disconnectInBackground(client);
+      // Disconnect again after settlement so a connection that finishes late does not stay open.
+      op.then(
+        () => disconnectInBackground(client),
+        () => disconnectInBackground(client)
+      );
+      const err = new Error('Start cancelled by stop request');
+      err.isStartCancelled = true;
+      return err;
+    };
+
+    if (signal.aborted) {
+      throw cancel();
+    }
+
+    let onAbort;
+    try {
+      return await new Promise((resolve, reject) => {
+        onAbort = () => reject(cancel());
+        signal.addEventListener('abort', onAbort, { once: true });
+        op.then(resolve, reject);
+      });
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   async doStart(config, startFrom, requestedCatchUpLimit = 0) {
     const { source, target } = config;
     const groupId = source.groupId || 'kafka-bridge-group';
+    this.topics = { source: source.topic, target: target.topic };
 
     try {
       if (!START_POSITIONS.includes(startFrom)) {
@@ -185,12 +230,14 @@ class KafkaBridge extends EventEmitter {
 
       const producer = targetKafka.producer();
       this.producer = producer;
-      await producer.connect();
+      await this.cancellable(producer, producer.connect());
       this.metrics.setConnection('target', 'connected');
       this.log(`Connected producer to target cluster (${target.brokers.join(', ')})`);
+      if (this.startCancelled()) return;
 
       if (target.preservePartition) {
         await this.checkPartitionCounts(sourceKafka, source.topic, targetKafka, target.topic);
+        if (this.startCancelled()) return;
       }
 
       for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
@@ -220,25 +267,20 @@ class KafkaBridge extends EventEmitter {
           }
           break;
         } catch (err) {
-          if (this.stopRequested) {
-            this.log('Start cancelled by stop request');
-            return;
-          }
+          if (this.startCancelled()) return;
           const errType = [err && err.type, err && err.cause && err.cause.type]
             .find((t) => COORDINATOR_RETRY_TYPES.includes(t));
           if (!errType || attempt === MAX_COORDINATOR_RETRIES) {
-            throw err;
+            throw withTopicGuide(err, { side: 'A', topic: source.topic });
           }
           this.log(
             `Coordinator not ready (${errType}, attempt ${attempt}/${MAX_COORDINATOR_RETRIES}); retrying in ${this.coordinatorRetryDelayMs}ms`
           );
           await new Promise((resolve) => setTimeout(resolve, this.coordinatorRetryDelayMs));
-          if (this.stopRequested) {
-            this.log('Start cancelled by stop request');
-            return;
-          }
+          if (this.startCancelled()) return;
         }
       }
+      if (this.startCancelled()) return;
 
       const consumer = sourceKafka.consumer({
         groupId,
@@ -257,31 +299,42 @@ class KafkaBridge extends EventEmitter {
         if (this.consumer !== consumer) return;
         this.metrics.setConnection('source', 'connected');
       });
-      await consumer.connect();
+      consumer.on(consumer.events.END_BATCH_PROCESS, ({ payload }) => {
+        if (this.consumer !== consumer || payload.batchSize !== 0) return;
+        const { partition, highWatermark, lastOffset } = payload;
+        this.metrics.recordBatch(partition, highWatermark, (BigInt(lastOffset) + 1n).toString());
+        this.updateCatchUp(partition, lastOffset);
+      });
+      await this.cancellable(consumer, consumer.connect());
       this.metrics.setConnection('source', 'connected');
+      if (this.startCancelled()) return;
       // Every partition already has a committed start offset above; fromBeginning: true only
       // ensures an offset purged mid-run resets to the oldest remaining message instead of latest.
-      await consumer.subscribe({ topic: source.topic, fromBeginning: true });
+      await this.cancellable(consumer, consumer.subscribe({ topic: source.topic, fromBeginning: true }));
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
+      if (this.startCancelled()) return;
 
       await consumer.run({
         eachBatchAutoResolve: false,
         eachBatch: async (payload) => {
-          if (this.consumer !== consumer) return;
+          if (this.consumer !== consumer || this.stopRequested) return;
           await this.forwardBatch(producer, target, payload);
         },
       });
 
-      if (this.stopRequested) {
-        // stop() was called while we were starting; it will disconnect once we return.
-        this.log('Start cancelled by stop request');
-        return;
+      if (this.startCancelled()) return;
+      if (this.consumer !== consumer) {
+        throw new Error(this.lastError || 'Consumer stopped while starting');
       }
 
       this.status = 'running';
       this.stats.startedAt = new Date().toISOString();
       this.log('Bridge is running');
     } catch (err) {
+      if (err && err.isStartCancelled) {
+        this.startCancelled();
+        return;
+      }
       this.lastError = err.message;
       this.log(`ERROR starting bridge: ${err.message}`);
       await this.disconnectClients();
@@ -290,10 +343,31 @@ class KafkaBridge extends EventEmitter {
     }
   }
 
+  async countPartitions(kafka, topic, side) {
+    const admin = kafka.admin();
+    await this.cancellable(admin, admin.connect());
+    try {
+      const { topics } = await this.cancellable(
+        admin,
+        admin.fetchTopicMetadata({ topics: [topic] })
+      );
+      return topics[0].partitions.length;
+    } catch (err) {
+      if (err && err.isStartCancelled) throw err;
+      throw withTopicGuide(err, { side, topic });
+    } finally {
+      if (this.stopRequested) {
+        disconnectInBackground(admin);
+      } else {
+        await admin.disconnect();
+      }
+    }
+  }
+
   async checkPartitionCounts(sourceKafka, sourceTopic, targetKafka, targetTopic) {
     const [sourceCount, targetCount] = await Promise.all([
-      countPartitions(sourceKafka, sourceTopic),
-      countPartitions(targetKafka, targetTopic),
+      this.countPartitions(sourceKafka, sourceTopic, 'A'),
+      this.countPartitions(targetKafka, targetTopic, 'B'),
     ]);
     if (targetCount < sourceCount) {
       throw new Error(
@@ -316,20 +390,23 @@ class KafkaBridge extends EventEmitter {
    */
   async prepareGroupOffsets(kafka, groupId, topic, startFrom, catchUpLimit = 0) {
     const admin = kafka.admin();
-    await admin.connect();
+    await this.cancellable(admin, admin.connect());
     try {
       let committedByPartition = null;
       if (startFrom === 'resume') {
-        const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
+        const [committed] = await this.cancellable(
+          admin,
+          admin.fetchOffsets({ groupId, topics: [topic] })
+        );
         committedByPartition = new Map(committed.partitions.map((p) => [p.partition, p.offset]));
       }
 
-      const offsets = await admin.fetchTopicOffsets(topic);
+      const offsets = await this.cancellable(admin, admin.fetchTopicOffsets(topic));
 
       if (startFrom !== 'resume') {
         const targetField = startFrom === 'earliest' ? 'low' : 'high';
         const partitions = offsets.map((o) => ({ partition: o.partition, offset: o[targetField] }));
-        await commitGroupOffsets(kafka, { groupId, topic, partitions, signal: this.startAbort.signal });
+        await commitGroupOffsets(kafka, { admin, groupId, topic, partitions, signal: this.startAbort.signal });
 
         const seeds = offsets.map(({ partition, high, low }) => ({
           partition,
@@ -385,7 +462,7 @@ class KafkaBridge extends EventEmitter {
       });
 
       if (updates.length > 0) {
-        await commitGroupOffsets(kafka, { groupId, topic, partitions: updates, signal: this.startAbort.signal });
+        await commitGroupOffsets(kafka, { admin, groupId, topic, partitions: updates, signal: this.startAbort.signal });
       }
 
       this.metrics.seedPartitions(seeds);
@@ -427,7 +504,11 @@ class KafkaBridge extends EventEmitter {
 
       return expired.map(({ partition, low, high }) => ({ partition, nextOffset: low, high }));
     } finally {
-      await admin.disconnect();
+      if (this.stopRequested) {
+        disconnectInBackground(admin);
+      } else {
+        await admin.disconnect();
+      }
     }
   }
 
@@ -489,55 +570,82 @@ class KafkaBridge extends EventEmitter {
           messages: chunk.map((message) => toOutgoing(message, batch.partition, target)),
         });
       } catch (err) {
+        // KafkaJS re-wraps errors keeping only e.cause || e, so record the cause chain too.
+        let cur = err;
+        for (let depth = 0; depth < 5 && cur && typeof cur === 'object'; depth += 1) {
+          this.sendErrors.add(cur);
+          cur = cur.cause;
+        }
+        const guided = withTopicGuide(err, { side: 'B', topic: target.topic });
         this.stats.errors += chunk.length;
         this.metrics.recordError(chunk.length);
         this.metrics.setConnection('target', 'error');
-        this.lastError = err.message;
+        this.lastError = guided.message;
         entries.forEach((entry) => {
           entry.status = 'error';
-          entry.error = err.message;
+          entry.error = guided.message;
           this.recordMessage(entry);
         });
         this.log(
           `ERROR forwarding ${chunk.length} message(s) (partition ${batch.partition}, offsets ` +
-            `${chunk[0].offset}-${chunk[chunk.length - 1].offset}): ${err.message}`
+            `${chunk[0].offset}-${chunk[chunk.length - 1].offset}): ${guided.message}`
         );
         // Re-throw so kafkajs does NOT commit these offsets. The messages will be retried
         // (or the consumer will crash) instead of being silently dropped.
         throw err;
       }
 
+      const lastOffset = chunk[chunk.length - 1].offset;
+      const isLastChunk = i + chunk.length >= batch.messages.length;
+      const progressOffset =
+        isLastChunk && typeof batch.lastOffset === 'function' ? batch.lastOffset() : lastOffset;
       this.stats.produced += chunk.length;
-      this.metrics.recordForwarded(batch.partition, chunk.length, chunk[chunk.length - 1].offset);
+      this.metrics.recordForwarded(batch.partition, chunk.length, progressOffset);
       this.metrics.setConnection('target', 'connected');
       entries.forEach((entry) => {
         entry.status = 'forwarded';
         this.recordMessage(entry);
       });
-      const lastOffset = chunk[chunk.length - 1].offset;
       resolveOffset(lastOffset);
-      if (limit > 0 && this.catchUpTargets.has(batch.partition)) {
-        const targetHigh = this.catchUpTargets.get(batch.partition);
-        if (BigInt(lastOffset) + 1n >= targetHigh) {
-          this.catchUpTargets.delete(batch.partition);
-          if (this.catchUpTargets.size === 0) {
-            this.catchUpLimit = 0;
-            this.nextSendAt = 0;
-            this.log('Caught up with existing messages; rate limit removed');
-          }
-        }
-      }
+      this.updateCatchUp(batch.partition, progressOffset);
       i += chunk.length;
       await heartbeat();
     }
   }
 
+  updateCatchUp(partition, lastOffset) {
+    if (this.catchUpLimit <= 0 || !this.catchUpTargets.has(partition)) return;
+    const targetHigh = this.catchUpTargets.get(partition);
+    if (BigInt(lastOffset) + 1n >= targetHigh) {
+      this.catchUpTargets.delete(partition);
+      if (this.catchUpTargets.size === 0) {
+        this.catchUpLimit = 0;
+        this.nextSendAt = 0;
+        this.log('Caught up with existing messages; rate limit removed');
+      }
+    }
+  }
+
   handleCrash({ error, restart }) {
-    const message = error && error.message ? error.message : String(error);
+    const isTarget = this.metrics.connections.target === 'error';
+    let isSendError = false;
+    let cur = error;
+    for (let i = 0; i <= 5 && cur; i += 1) {
+      if (typeof cur === 'object' && this.sendErrors.has(cur)) {
+        isSendError = true;
+        break;
+      }
+      cur = typeof cur === 'object' ? cur.cause : null;
+    }
+    const guided = withTopicGuide(error, {
+      side: isSendError ? 'B' : 'A',
+      topic: isSendError ? this.topics.target : this.topics.source,
+    });
+    const message = guided && guided.message ? guided.message : String(guided);
     this.lastError = message;
     if (restart) {
       // Keep target errors attributed to target rather than marking source as errored.
-      if (this.metrics.connections.target !== 'error') {
+      if (!isTarget) {
         this.metrics.setConnection('source', 'error');
       }
       this.log(`Consumer crashed and will restart automatically: ${message}`);
@@ -549,6 +657,7 @@ class KafkaBridge extends EventEmitter {
   }
 
   async disconnectClients() {
+    const runId = this.runId;
     this.metrics.setConnection('source', 'disconnected');
     this.metrics.setConnection('target', 'disconnected');
     const clients = [
@@ -562,12 +671,16 @@ class KafkaBridge extends EventEmitter {
       try {
         await client.disconnect();
       } catch (err) {
-        this.lastError = err.message;
+        if (this.runId === runId && !this.lastError) {
+          this.lastError = err.message;
+        }
         this.log(`ERROR disconnecting ${name}: ${err.message}`);
       }
     }
     // Mark lag unknown after clients drain so late sends cannot overwrite it.
-    this.metrics.markLagUnknown();
+    if (this.runId === runId) {
+      this.metrics.markLagUnknown();
+    }
   }
 
   async stop() {

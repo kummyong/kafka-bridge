@@ -1,22 +1,12 @@
 // kafkajs admin.setOffsets can hang forever when its internal consumer crashes
 // (e.g. TOPIC_AUTHORIZATION_FAILED), ignoring stop requests during startup.
-// This helper manages the temporary consumer directly so every stage races
-// against cancellation, timeout, and crash events.
+// This helper joins with a paused temporary consumer, commits all requested
+// offsets explicitly, disconnects, and verifies them via admin.fetchOffsets so
+// every stage races against cancellation, timeout, and crash events.
+
+const { withTopicGuide } = require('./kafkaErrors');
 
 const CANCEL_MESSAGE = 'Start cancelled by stop request';
-
-function normalizeError(err, topic) {
-  const isTopicAuthFailed =
-    (err && err.type === 'TOPIC_AUTHORIZATION_FAILED') ||
-    (err && err.cause && err.cause.type === 'TOPIC_AUTHORIZATION_FAILED');
-  if (isTopicAuthFailed) {
-    return new Error(
-      `A 토픽 "${topic}"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.`,
-      { cause: err }
-    );
-  }
-  return err;
-}
 
 function disconnectWithoutWaiting(consumer) {
   try {
@@ -24,18 +14,21 @@ function disconnectWithoutWaiting(consumer) {
   } catch {}
 }
 
-async function commitGroupOffsets(kafka, { groupId, topic, partitions, signal, timeoutMs = 60000 }) {
+async function commitGroupOffsets(kafka, { admin, groupId, topic, partitions, signal, timeoutMs = 60000 }) {
   if (signal && signal.aborted) {
     throw new Error(CANCEL_MESSAGE);
   }
 
   const consumer = kafka.consumer({
     groupId,
+    maxWaitTimeInMs: 100,
     retry: { retries: 5, restartOnFailure: async () => false },
   });
 
   let settled = false;
-  let fetched = false;
+  let committed = false;
+  let disconnected = false;
+  let joining = false;
   let finish;
   let timer = null;
 
@@ -73,20 +66,8 @@ async function commitGroupOffsets(kafka, { groupId, topic, partitions, signal, t
   }, timeoutMs);
 
   consumer.on(consumer.events.CRASH, ({ payload }) => {
-    if (fetched) return;
+    if (committed) return;
     finish((payload && payload.error) || new Error('Consumer crashed while saving start position'));
-  });
-  consumer.on(consumer.events.FETCH, () => {
-    if (settled || fetched) return;
-    fetched = true;
-    try {
-      Promise.resolve(consumer.disconnect()).then(
-        () => finish(null),
-        () => finish(null)
-      );
-    } catch {
-      finish(null);
-    }
   });
 
   const workflow = (async () => {
@@ -115,27 +96,110 @@ async function commitGroupOffsets(kafka, { groupId, topic, partitions, signal, t
       );
     }
 
-    const runPromise = consumer.run({
-      eachBatchAutoResolve: false,
-      eachBatch: async () => {},
-    });
-    Promise.resolve(runPromise).catch((err) => {
-      if (fetched) return;
+    let runPromise;
+    joining = true;
+    try {
+      runPromise = consumer.run({
+        autoCommit: false,
+        eachBatchAutoResolve: false,
+        eachBatch: async () => {},
+      });
+    } catch (err) {
+      joining = false;
+      throw err;
+    }
+
+    let runSettled = false;
+    const onRunSettled = () => {
+      if (runSettled) return;
+      runSettled = true;
+      joining = false;
+      if (settled && !disconnected) {
+        disconnected = true;
+        disconnectWithoutWaiting(consumer);
+      }
+    };
+
+    Promise.resolve(runPromise).then(onRunSettled, (err) => {
+      if (committed) {
+        joining = false;
+        return;
+      }
       finish(err);
+      onRunSettled();
     });
 
     consumer.pause([{ topic }]);
-    for (const { partition, offset } of partitions) {
-      consumer.seek({ topic, partition, offset });
+
+    await runPromise;
+    if (settled) {
+      return;
     }
+
+    await consumer.commitOffsets(
+      partitions.map(({ partition, offset }) => ({ topic, partition, offset }))
+    );
+    if (settled) {
+      disconnectWithoutWaiting(consumer);
+      return;
+    }
+    committed = true;
+
+    try {
+      await consumer.disconnect();
+    } catch {} finally {
+      disconnected = true;
+    }
+    if (settled) {
+      return;
+    }
+
+    const saved = await admin.fetchOffsets({ groupId, topics: [topic] });
+    if (settled) {
+      return;
+    }
+
+    const topicOffsets = Array.isArray(saved)
+      ? saved.find((entry) => entry && entry.topic === topic)
+      : null;
+    const savedPartitions = topicOffsets && Array.isArray(topicOffsets.partitions)
+      ? topicOffsets.partitions
+      : [];
+    const savedByPartition = new Map(
+      savedPartitions.map((entry) => [entry.partition, entry.offset])
+    );
+    const mismatched = partitions
+      .filter(({ partition, offset }) => {
+        if (!savedByPartition.has(partition)) return true;
+        const savedOffset = savedByPartition.get(partition);
+        if (savedOffset === undefined || savedOffset === null || savedOffset === '') return true;
+        try {
+          return BigInt(savedOffset) !== BigInt(offset);
+        } catch {
+          return true;
+        }
+      })
+      .map(({ partition }) => partition);
+
+    if (mismatched.length > 0) {
+      throw new Error(
+        `Start position of group "${groupId}" was not saved for partition(s) ${mismatched.join(', ')}`
+      );
+    }
+
+    finish(null);
   })();
   workflow.catch((err) => finish(err));
 
   try {
     await done;
   } catch (err) {
-    disconnectWithoutWaiting(consumer);
-    throw normalizeError(err, topic);
+    // Defer disconnect while joining so kafkajs finishes JoinGroup and leaves
+    // the group cleanly instead of leaving an orphaned member on the broker.
+    if (!disconnected && !joining) {
+      disconnectWithoutWaiting(consumer);
+    }
+    throw withTopicGuide(err, { side: 'A', topic });
   }
 }
 

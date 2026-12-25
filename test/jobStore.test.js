@@ -247,6 +247,86 @@ describe('JobStore clusters and persistence', () => {
     expect(clusters.target.sasl.password).toBe('');
   });
 
+  test('requires password re-entry when broker is added or username changes with stored password', () => {
+    store.saveClusters({
+      source: makeCluster({
+        brokers: ['b1:9092', 'b2:9092'],
+        sasl: { mechanism: 'plain', username: 'u1', password: 'pw1' }
+      }),
+      target: makeCluster({
+        brokers: ['t1:9092', 't2:9092'],
+        sasl: { mechanism: 'scram-sha-256', username: 'u2', password: 'pw2' }
+      })
+    });
+
+    // 브로커 주소가 줄거나 순서/대소문자만 바뀌면 기존 비밀번호 유지
+    store.saveClusters({
+      source: makeCluster({
+        brokers: ['B2:9092'],
+        sasl: { mechanism: 'plain', username: 'u1', password: '' }
+      }),
+      target: makeCluster({
+        brokers: ['T2:9092', 't1:9092'],
+        sasl: { mechanism: 'scram-sha-256', username: 'u2', password: '' }
+      })
+    });
+    expect(store.getClusters().source.sasl.password).toBe('pw1');
+    expect(store.getClusters().target.sasl.password).toBe('pw2');
+
+    // A 운영: 전에 없던 주소 추가
+    expect(() =>
+      store.saveClusters({
+        source: makeCluster({
+          brokers: ['b2:9092', 'b3:9092'],
+          sasl: { mechanism: 'plain', username: 'u1', password: '' }
+        }),
+        target: makeCluster({
+          brokers: ['t2:9092', 't1:9092'],
+          sasl: { mechanism: 'scram-sha-256', username: 'u2', password: '' }
+        })
+      })
+    ).toThrow('A 운영의 주소나 아이디가 바뀌었습니다. 비밀번호를 다시 입력하세요.');
+    expect(store.getClusters().source.brokers).toEqual(['B2:9092']);
+
+    // B 받는 쪽: 아이디 변경
+    let caught;
+    try {
+      store.saveClusters({
+        source: makeCluster({
+          brokers: ['B2:9092'],
+          sasl: { mechanism: 'plain', username: 'u1', password: '' }
+        }),
+        target: makeCluster({
+          brokers: ['t2:9092', 't1:9092'],
+          sasl: { mechanism: 'scram-sha-256', username: 'u2-new', password: '' }
+        })
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeDefined();
+    expect(caught.status).toBe(400);
+    expect(caught.message).toBe('B 받는 쪽의 주소나 아이디가 바뀌었습니다. 비밀번호를 다시 입력하세요.');
+    expect(store.getClusters().target.sasl.username).toBe('u2');
+
+  });
+
+  test('allows empty password when no password is stored even if broker or username changes', () => {
+    store.saveClusters({
+      source: makeCluster({ brokers: ['a1:9092'], sasl: { mechanism: 'plain', username: 'u1', password: '' } }),
+      target: makeCluster({ brokers: ['b1:9092'], sasl: { mechanism: 'plain', username: 'u2', password: '' } })
+    });
+
+    store.saveClusters({
+      source: makeCluster({ brokers: ['a2:9092'], sasl: { mechanism: 'plain', username: 'u1-new', password: '' } }),
+      target: makeCluster({ brokers: ['b2:9092'], sasl: { mechanism: 'plain', username: 'u2-new', password: '' } })
+    });
+
+    const clusters = store.getClusters();
+    expect(clusters.source.sasl.password).toBe('');
+    expect(clusters.target.sasl.password).toBe('');
+  });
+
   test('returns defensive copies on every read', () => {
     store.saveClusters({ source: makeCluster(), target: makeCluster() });
     const clusters = store.getClusters();

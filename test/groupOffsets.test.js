@@ -2,10 +2,9 @@ const { commitGroupOffsets } = require('../groupOffsets');
 
 const EVENTS = {
   CRASH: 'consumer.crash',
-  FETCH: 'consumer.fetch',
 };
 
-function createFakeKafka({ groupState = 'Empty' } = {}) {
+function createFakeKafka({ groupState = 'Empty', savedOffsets } = {}) {
   const listeners = new Map();
   const consumerOptions = [];
 
@@ -21,10 +20,24 @@ function createFakeKafka({ groupState = 'Empty' } = {}) {
     connect: jest.fn().mockResolvedValue(undefined),
     subscribe: jest.fn().mockResolvedValue(undefined),
     describeGroup: jest.fn().mockResolvedValue({ state: groupState }),
-    run: jest.fn(() => new Promise(() => {})),
+    run: jest.fn().mockResolvedValue(undefined),
     pause: jest.fn(),
-    seek: jest.fn(),
+    commitOffsets: jest.fn().mockResolvedValue(undefined),
     disconnect: jest.fn().mockResolvedValue(undefined),
+  };
+
+  const defaultSavedOffsets = [
+    {
+      topic: 'orders',
+      partitions: [
+        { partition: 0, offset: '100', metadata: null },
+        { partition: 1, offset: '101', metadata: null },
+      ],
+    },
+  ];
+
+  const admin = {
+    fetchOffsets: jest.fn().mockResolvedValue(savedOffsets !== undefined ? savedOffsets : defaultSavedOffsets),
   };
 
   const emit = (event, payload) => {
@@ -39,7 +52,7 @@ function createFakeKafka({ groupState = 'Empty' } = {}) {
     }),
   };
 
-  return { kafka, consumer, emit, consumerOptions };
+  return { kafka, admin, consumer, emit, consumerOptions };
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -54,31 +67,63 @@ const baseArgs = {
 };
 
 describe('commitGroupOffsets', () => {
-  test('pauses, seeks partitions, disables restartOnFailure, and disconnects on first FETCH', async () => {
-    const { kafka, consumer, emit, consumerOptions } = createFakeKafka();
-    consumer.run.mockImplementation(() => {
-      queueMicrotask(() => emit(EVENTS.FETCH, {}));
-      return new Promise(() => {});
+  test('joins paused, commits all partitions once, disconnects, and verifies offsets', async () => {
+    const { kafka, admin, consumer, consumerOptions } = createFakeKafka();
+    const callOrder = [];
+    consumer.run.mockImplementation(async () => {
+      callOrder.push('run');
+    });
+    consumer.pause.mockImplementation(() => {
+      callOrder.push('pause');
+    });
+    consumer.commitOffsets.mockImplementation(async () => {
+      callOrder.push('commitOffsets');
+    });
+    consumer.disconnect.mockImplementation(async () => {
+      callOrder.push('disconnect');
+    });
+    admin.fetchOffsets.mockImplementation(async () => {
+      callOrder.push('fetchOffsets');
+      return [
+        {
+          topic: 'orders',
+          partitions: [
+            { partition: 0, offset: '100', metadata: null },
+            { partition: 1, offset: '101', metadata: null },
+          ],
+        },
+      ];
     });
 
-    await expect(commitGroupOffsets(kafka, baseArgs)).resolves.toBeUndefined();
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).resolves.toBeUndefined();
 
     expect(kafka.consumer).toHaveBeenCalledTimes(1);
     expect(consumerOptions[0].groupId).toBe('g1');
+    expect(consumerOptions[0].maxWaitTimeInMs).toBe(100);
     expect(await consumerOptions[0].retry.restartOnFailure()).toBe(false);
     expect(consumer.connect).toHaveBeenCalledTimes(1);
     expect(consumer.subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: true });
     expect(consumer.describeGroup).toHaveBeenCalledTimes(1);
+    expect(consumer.run).toHaveBeenCalledWith({
+      autoCommit: false,
+      eachBatchAutoResolve: false,
+      eachBatch: expect.any(Function),
+    });
     expect(consumer.pause).toHaveBeenCalledWith([{ topic: 'orders' }]);
-    expect(consumer.seek).toHaveBeenNthCalledWith(1, { topic: 'orders', partition: 0, offset: '100' });
-    expect(consumer.seek).toHaveBeenNthCalledWith(2, { topic: 'orders', partition: 1, offset: '101' });
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(1);
+    expect(consumer.commitOffsets).toHaveBeenCalledWith([
+      { topic: 'orders', partition: 0, offset: '100' },
+      { topic: 'orders', partition: 1, offset: '101' },
+    ]);
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(admin.fetchOffsets).toHaveBeenCalledWith({ groupId: 'g1', topics: ['orders'] });
+    expect(callOrder).toEqual(['run', 'pause', 'commitOffsets', 'disconnect', 'fetchOffsets']);
   });
 
   test('rejects without calling run when consumer group has running instances', async () => {
-    const { kafka, consumer } = createFakeKafka({ groupState: 'Stable' });
+    const { kafka, admin, consumer } = createFakeKafka({ groupState: 'Stable' });
 
-    await expect(commitGroupOffsets(kafka, baseArgs)).rejects.toThrow(
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).rejects.toThrow(
       'The consumer group must have no running instances, current state: Stable'
     );
 
@@ -87,22 +132,23 @@ describe('commitGroupOffsets', () => {
   });
 
   test('wraps CRASH with direct TOPIC_AUTHORIZATION_FAILED type in Korean message with cause', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
+    const { kafka, admin, consumer, emit } = createFakeKafka();
     const rawError = Object.assign(new Error('not authorized'), { type: 'TOPIC_AUTHORIZATION_FAILED' });
     consumer.run.mockImplementation(() => {
       queueMicrotask(() => emit(EVENTS.CRASH, { error: rawError }));
       return new Promise(() => {});
     });
 
-    await expect(commitGroupOffsets(kafka, baseArgs)).rejects.toMatchObject({
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).rejects.toMatchObject({
       message: 'A 토픽 "orders"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.',
       cause: rawError,
+      isTopicGuide: true,
     });
-    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(consumer.disconnect).toHaveBeenCalledTimes(0);
   });
 
   test('wraps CRASH with cause.type TOPIC_AUTHORIZATION_FAILED in Korean message with cause', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
+    const { kafka, admin, consumer, emit } = createFakeKafka();
     const rawError = new Error('wrapped', {
       cause: { type: 'TOPIC_AUTHORIZATION_FAILED' },
     });
@@ -111,15 +157,16 @@ describe('commitGroupOffsets', () => {
       return new Promise(() => {});
     });
 
-    await expect(commitGroupOffsets(kafka, baseArgs)).rejects.toMatchObject({
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).rejects.toMatchObject({
       message: 'A 토픽 "orders"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.',
       cause: rawError,
+      isTopicGuide: true,
     });
-    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(consumer.disconnect).toHaveBeenCalledTimes(0);
   });
 
   test('rejects with the exact same error object for non-authorization CRASH errors', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
+    const { kafka, admin, consumer, emit } = createFakeKafka();
     const rawError = Object.assign(new Error('boom'), { type: 'UNKNOWN_ERROR' });
     consumer.run.mockImplementation(() => {
       queueMicrotask(() => emit(EVENTS.CRASH, { error: rawError }));
@@ -128,7 +175,7 @@ describe('commitGroupOffsets', () => {
 
     let caught;
     try {
-      await commitGroupOffsets(kafka, baseArgs);
+      await commitGroupOffsets(kafka, { ...baseArgs, admin });
     } catch (err) {
       caught = err;
     }
@@ -137,13 +184,13 @@ describe('commitGroupOffsets', () => {
   });
 
   test('rejects when consumer.run rejects', async () => {
-    const { kafka, consumer } = createFakeKafka();
+    const { kafka, admin, consumer } = createFakeKafka();
     const runError = new Error('run failed');
     consumer.run.mockRejectedValueOnce(runError);
 
     let caught;
     try {
-      await commitGroupOffsets(kafka, baseArgs);
+      await commitGroupOffsets(kafka, { ...baseArgs, admin });
     } catch (err) {
       caught = err;
     }
@@ -152,15 +199,73 @@ describe('commitGroupOffsets', () => {
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
   });
 
+  test('does not call commitOffsets when CRASH fires during join and run resolves', async () => {
+    const { kafka, admin, consumer, emit } = createFakeKafka();
+    const crashError = new Error('join crashed');
+    let resolveRun;
+    consumer.run.mockImplementation(() => new Promise((resolve) => {
+      resolveRun = resolve;
+    }));
+
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin });
+    const assertion = expect(promise).rejects.toBe(crashError);
+    await flush();
+    emit(EVENTS.CRASH, { error: crashError });
+    resolveRun();
+    await flush();
+
+    await assertion;
+    expect(consumer.commitOffsets).not.toHaveBeenCalled();
+    expect(admin.fetchOffsets).not.toHaveBeenCalled();
+  });
+
+  test('rejects when consumer.commitOffsets rejects', async () => {
+    const { kafka, admin, consumer } = createFakeKafka();
+    const commitError = new Error('commit failed');
+    consumer.commitOffsets.mockRejectedValueOnce(commitError);
+
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).rejects.toBe(commitError);
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(admin.fetchOffsets).not.toHaveBeenCalled();
+  });
+
+  test('rejects with partition numbers when fetched offsets differ or are -1', async () => {
+    const args = {
+      groupId: 'g1',
+      topic: 'orders',
+      partitions: [
+        { partition: 0, offset: '100' },
+        { partition: 1, offset: '101' },
+        { partition: 2, offset: '102' },
+      ],
+    };
+    const { kafka, admin } = createFakeKafka({
+      savedOffsets: [
+        {
+          topic: 'orders',
+          partitions: [
+            { partition: 0, offset: '99', metadata: null },
+            { partition: 1, offset: '101', metadata: null },
+            { partition: 2, offset: '-1', metadata: null },
+          ],
+        },
+      ],
+    });
+
+    await expect(commitGroupOffsets(kafka, { ...args, admin })).rejects.toThrow(
+      'Start position of group "g1" was not saved for partition(s) 0, 2'
+    );
+  });
+
   test('rejects immediately when aborted during hanging connect and never calls subscribe', async () => {
     let resolveConnect;
-    const { kafka, consumer } = createFakeKafka();
+    const { kafka, admin, consumer } = createFakeKafka();
     consumer.connect.mockReturnValue(new Promise((resolve) => {
       resolveConnect = resolve;
     }));
     const controller = new AbortController();
 
-    const promise = commitGroupOffsets(kafka, { ...baseArgs, signal: controller.signal });
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
     controller.abort();
 
     await expect(promise).rejects.toThrow('Start cancelled by stop request');
@@ -174,24 +279,70 @@ describe('commitGroupOffsets', () => {
     expect(consumer.disconnect).toHaveBeenCalledTimes(2);
   });
 
+  test('defers disconnect until run resolves when aborted during join', async () => {
+    let resolveRun;
+    const { kafka, admin, consumer } = createFakeKafka();
+    consumer.run.mockImplementation(() => new Promise((resolve) => {
+      resolveRun = resolve;
+    }));
+    const controller = new AbortController();
+
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+    await flush();
+    controller.abort();
+
+    await expect(promise).rejects.toThrow('Start cancelled by stop request');
+    expect(consumer.disconnect).toHaveBeenCalledTimes(0);
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
+
+    resolveRun();
+    await flush();
+
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
+  });
+
+  test('disconnects once after run rejects following abort during join', async () => {
+    let rejectRun;
+    const { kafka, admin, consumer } = createFakeKafka();
+    consumer.run.mockImplementation(() => new Promise((_, reject) => {
+      rejectRun = reject;
+    }));
+    const controller = new AbortController();
+
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+    await flush();
+    controller.abort();
+
+    await expect(promise).rejects.toThrow('Start cancelled by stop request');
+    expect(consumer.disconnect).toHaveBeenCalledTimes(0);
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
+
+    rejectRun(new Error('join failed'));
+    await flush();
+
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(0);
+  });
+
   test('rejects without creating a consumer when signal is already aborted', async () => {
-    const { kafka } = createFakeKafka();
+    const { kafka, admin } = createFakeKafka();
     const controller = new AbortController();
     controller.abort();
 
-    await expect(commitGroupOffsets(kafka, { ...baseArgs, signal: controller.signal })).rejects.toThrow(
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal })).rejects.toThrow(
       'Start cancelled by stop request'
     );
     expect(kafka.consumer).not.toHaveBeenCalled();
   });
 
   test('rejects with timeout error when timeoutMs elapses', async () => {
-    jest.useFakeTimers();
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'setImmediate'] });
     try {
-      const { kafka, consumer } = createFakeKafka();
+      const { kafka, admin, consumer } = createFakeKafka();
       consumer.connect.mockReturnValue(new Promise(() => {}));
 
-      const promise = commitGroupOffsets(kafka, { ...baseArgs, timeoutMs: 5000 });
+      const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, timeoutMs: 5000 });
       jest.advanceTimersByTime(5000);
 
       await expect(promise).rejects.toThrow(
@@ -204,26 +355,23 @@ describe('commitGroupOffsets', () => {
   });
 
   test('rejects without waiting for a hanging disconnect on failure', async () => {
-    const { kafka, consumer } = createFakeKafka({ groupState: 'Stable' });
+    const { kafka, admin, consumer } = createFakeKafka({ groupState: 'Stable' });
     consumer.disconnect.mockReturnValue(new Promise(() => {}));
 
-    await expect(commitGroupOffsets(kafka, baseArgs)).rejects.toThrow(
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).rejects.toThrow(
       'The consumer group must have no running instances, current state: Stable'
     );
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
   });
 
-  test('fails with cancel error when aborted while disconnect hangs after FETCH', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
+  test('fails with cancel error when aborted while disconnect hangs after commitOffsets', async () => {
+    const { kafka, admin, consumer } = createFakeKafka();
     const controller = new AbortController();
     consumer.disconnect.mockImplementation(() => new Promise(() => {}));
-    consumer.run.mockImplementation(() => {
-      queueMicrotask(() => emit(EVENTS.FETCH, {}));
-      return new Promise(() => {});
-    });
 
-    const promise = commitGroupOffsets(kafka, { ...baseArgs, signal: controller.signal });
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
     await flush();
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(1);
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
 
     controller.abort();
@@ -231,20 +379,15 @@ describe('commitGroupOffsets', () => {
     await expect(promise).rejects.toThrow('Start cancelled by stop request');
   });
 
-  test('fails with timeout error when disconnect hangs after FETCH', async () => {
-    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+  test('fails with timeout error when disconnect hangs after commitOffsets', async () => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'setImmediate'] });
     try {
-      const { kafka, consumer, emit } = createFakeKafka();
+      const { kafka, admin, consumer } = createFakeKafka();
       consumer.disconnect.mockImplementation(() => new Promise(() => {}));
-      consumer.run.mockImplementation(() => {
-        queueMicrotask(() => emit(EVENTS.FETCH, {}));
-        return new Promise(() => {});
-      });
 
-      const promise = commitGroupOffsets(kafka, { ...baseArgs, timeoutMs: 1000 });
-      for (let i = 0; i < 15; i++) {
-        await Promise.resolve();
-      }
+      const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, timeoutMs: 1000 });
+      await flush();
+      expect(consumer.commitOffsets).toHaveBeenCalledTimes(1);
       expect(consumer.disconnect).toHaveBeenCalledTimes(1);
 
       const assertion = expect(promise).rejects.toThrow('Timed out after 1s');
@@ -255,62 +398,45 @@ describe('commitGroupOffsets', () => {
     }
   });
 
-  test('calls disconnect only once when FETCH fires multiple times', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
+  test('fails with cancel error when aborted while admin.fetchOffsets hangs', async () => {
+    const { kafka, admin, consumer } = createFakeKafka();
+    const controller = new AbortController();
+    admin.fetchOffsets.mockReturnValue(new Promise(() => {}));
+
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin, signal: controller.signal });
+    await flush();
+    expect(admin.fetchOffsets).toHaveBeenCalledTimes(1);
+
+    controller.abort();
+
+    await expect(promise).rejects.toThrow('Start cancelled by stop request');
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('resolves when CRASH fires after commitOffsets completes', async () => {
+    const { kafka, admin, consumer, emit } = createFakeKafka();
     let resolveDisconnect;
     consumer.disconnect.mockImplementation(
       () => new Promise((resolve) => {
         resolveDisconnect = resolve;
       })
     );
-    consumer.run.mockImplementation(() => {
-      queueMicrotask(() => {
-        emit(EVENTS.FETCH, {});
-        emit(EVENTS.FETCH, {});
-      });
-      return new Promise(() => {});
-    });
 
-    const promise = commitGroupOffsets(kafka, baseArgs);
+    const promise = commitGroupOffsets(kafka, { ...baseArgs, admin });
     await flush();
-    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
+    expect(consumer.commitOffsets).toHaveBeenCalledTimes(1);
 
+    emit(EVENTS.CRASH, { error: new Error('late crash') });
     resolveDisconnect();
-    await expect(promise).resolves.toBeUndefined();
-    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
-  });
 
-  test('resolves when CRASH fires after FETCH', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
-    let resolveDisconnect;
-    consumer.disconnect.mockImplementation(
-      () => new Promise((resolve) => {
-        resolveDisconnect = resolve;
-      })
-    );
-    consumer.run.mockImplementation(() => {
-      queueMicrotask(() => {
-        emit(EVENTS.FETCH, {});
-        emit(EVENTS.CRASH, { error: new Error('late crash') });
-      });
-      return new Promise(() => {});
-    });
-
-    const promise = commitGroupOffsets(kafka, baseArgs);
-    await flush();
-    resolveDisconnect();
     await expect(promise).resolves.toBeUndefined();
   });
 
-  test('resolves even if disconnect rejects after FETCH succeeded', async () => {
-    const { kafka, consumer, emit } = createFakeKafka();
-    consumer.run.mockImplementation(() => {
-      queueMicrotask(() => emit(EVENTS.FETCH, {}));
-      return new Promise(() => {});
-    });
+  test('resolves even if disconnect rejects after commitOffsets succeeded', async () => {
+    const { kafka, admin, consumer } = createFakeKafka();
     consumer.disconnect.mockRejectedValueOnce(new Error('disconnect failed'));
 
-    await expect(commitGroupOffsets(kafka, baseArgs)).resolves.toBeUndefined();
+    await expect(commitGroupOffsets(kafka, { ...baseArgs, admin })).resolves.toBeUndefined();
     expect(consumer.disconnect).toHaveBeenCalledTimes(1);
   });
 });

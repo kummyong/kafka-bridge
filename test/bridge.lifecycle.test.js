@@ -1,0 +1,623 @@
+jest.mock('kafkajs');
+jest.mock('../groupOffsets', () => ({ commitGroupOffsets: jest.fn() }));
+
+const KafkaBridge = require('../bridge');
+const { commitGroupOffsets } = require('../groupOffsets');
+const {
+  Kafka,
+  __producerInstances,
+  __consumerInstances,
+  __adminInstances,
+  __setTopicPartitions,
+  __setCommittedOffsets,
+  __reset,
+} = require('kafkajs');
+
+const baseConfig = {
+  source: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'g1' },
+  target: { brokers: ['localhost:9093'], topic: 'orders-mirror' },
+};
+
+const msg = (offset, key, value, extra = {}) => ({
+  offset: String(offset),
+  key: key === null ? null : Buffer.from(key),
+  value: Buffer.from(value),
+  headers: {},
+  timestamp: '1700000000000',
+  ...extra,
+});
+
+function deliver(consumer, partition, messages, { running = true, stale = false, lastOffset } = {}) {
+  const resolveOffset = jest.fn();
+  const heartbeat = jest.fn().mockResolvedValue(undefined);
+  const batch = { topic: 'orders', partition, messages };
+  if (lastOffset) {
+    batch.lastOffset = lastOffset;
+  }
+  const promise = consumer.eachBatch({
+    batch,
+    resolveOffset,
+    heartbeat,
+    isRunning: () => running,
+    isStale: () => stale,
+  });
+  return { promise, resolveOffset, heartbeat };
+}
+
+describe('KafkaBridge lifecycle and safety', () => {
+  let bridge;
+
+  beforeEach(() => {
+    __reset();
+    commitGroupOffsets.mockReset().mockResolvedValue(undefined);
+    bridge = new KafkaBridge();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('rejects start and disconnects clients when CRASH(restart: false) fires during run', async () => {
+    const origConsumer = Kafka.prototype.consumer;
+    let createdConsumer;
+    jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+      createdConsumer = origConsumer.call(this, opts);
+      createdConsumer.run.mockImplementationOnce(async ({ eachBatch }) => {
+        createdConsumer.eachBatch = eachBatch;
+        createdConsumer.emit(createdConsumer.events.CRASH, {
+          error: new Error('group join failed'),
+          restart: false,
+        });
+      });
+      return createdConsumer;
+    });
+
+    await expect(bridge.start(baseConfig)).rejects.toThrow('group join failed');
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBe('group join failed');
+    expect(__producerInstances[0].disconnect).toHaveBeenCalled();
+    expect(createdConsumer.disconnect).toHaveBeenCalled();
+  });
+
+  test('transitions to running when CRASH(restart: true) fires during run', async () => {
+    const origConsumer = Kafka.prototype.consumer;
+    jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+      const consumer = origConsumer.call(this, opts);
+      consumer.run.mockImplementationOnce(async ({ eachBatch }) => {
+        consumer.eachBatch = eachBatch;
+        consumer.emit(consumer.events.CRASH, {
+          error: new Error('transient error'),
+          restart: true,
+        });
+      });
+      return consumer;
+    });
+
+    await bridge.start(baseConfig);
+    expect(bridge.getStatus().status).toBe('running');
+    await bridge.stop();
+  });
+
+  test('passes connected admin to commitGroupOffsets and retries on REQUEST_TIMED_OUT cause', async () => {
+    bridge.coordinatorRetryDelayMs = 1;
+    const timeoutErr = new Error('coordinator failed');
+    timeoutErr.cause = { type: 'REQUEST_TIMED_OUT' };
+    commitGroupOffsets
+      .mockRejectedValueOnce(timeoutErr)
+      .mockResolvedValueOnce(undefined);
+
+    await bridge.start(baseConfig, { startFrom: 'latest' });
+
+    expect(commitGroupOffsets).toHaveBeenCalledTimes(2);
+    const firstOptions = commitGroupOffsets.mock.calls[0][1];
+    expect(firstOptions.admin).toBeDefined();
+    expect(__adminInstances).toContain(firstOptions.admin);
+    expect(bridge.getStatus().status).toBe('running');
+    await bridge.stop();
+  });
+
+  test('finishes start and stop without waiting for admin.disconnect when cancelled during prepare', async () => {
+    let stopPromise;
+    let capturedAdmin;
+    commitGroupOffsets.mockImplementationOnce(async (_kafka, { admin }) => {
+      capturedAdmin = admin;
+      admin.disconnect.mockImplementationOnce(() => new Promise(() => {}));
+      stopPromise = bridge.stop();
+      throw new Error('Start cancelled by stop request');
+    });
+
+    await bridge.start(baseConfig, { startFrom: 'latest' });
+    await stopPromise;
+
+    expect(capturedAdmin.disconnect).toHaveBeenCalledTimes(1);
+    expect(__consumerInstances).toHaveLength(0);
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('cancels start without creating consumer when stop is called during prepare', async () => {
+    let stopPromise;
+    commitGroupOffsets.mockImplementationOnce(async () => {
+      stopPromise = bridge.stop();
+    });
+
+    await bridge.start(baseConfig, { startFrom: 'latest' });
+    await stopPromise;
+
+    expect(__consumerInstances).toHaveLength(0);
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('cancels start without calling run when stop is called during consumer.connect', async () => {
+    const origConsumer = Kafka.prototype.consumer;
+    let createdConsumer;
+    let stopPromise;
+    jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+      createdConsumer = origConsumer.call(this, opts);
+      createdConsumer.connect.mockImplementationOnce(async () => {
+        stopPromise = bridge.stop();
+      });
+      return createdConsumer;
+    });
+
+    await bridge.start(baseConfig);
+    await stopPromise;
+
+    expect(createdConsumer.run).not.toHaveBeenCalled();
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('cancels start without calling run when stop is called during subscribe', async () => {
+    const origConsumer = Kafka.prototype.consumer;
+    let createdConsumer;
+    let stopPromise;
+    jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+      createdConsumer = origConsumer.call(this, opts);
+      createdConsumer.subscribe.mockImplementationOnce(async () => {
+        stopPromise = bridge.stop();
+      });
+      return createdConsumer;
+    });
+
+    await bridge.start(baseConfig);
+    await stopPromise;
+
+    expect(createdConsumer.run).not.toHaveBeenCalled();
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('releases catch-up limit on END_BATCH_PROCESS with batchSize 0 and ignores batchSize > 0', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '50' });
+    bridge.now = () => 0;
+    bridge.sleep = jest.fn().mockResolvedValue(undefined);
+
+    await bridge.start(baseConfig, { startFrom: 'resume', catchUpLimit: 10 });
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+
+    const consumer = __consumerInstances[__consumerInstances.length - 1];
+    const recordBatchSpy = jest.spyOn(bridge.metrics, 'recordBatch');
+
+    consumer.emit(consumer.events.END_BATCH_PROCESS, {
+      partition: 0,
+      batchSize: 1,
+      lastOffset: '99',
+      highWatermark: '100',
+    });
+    consumer.emit(consumer.events.END_BATCH_PROCESS, {
+      partition: 1,
+      batchSize: 1,
+      lastOffset: '100',
+      highWatermark: '101',
+    });
+    expect(recordBatchSpy).not.toHaveBeenCalled();
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+
+    consumer.emit(consumer.events.END_BATCH_PROCESS, {
+      partition: 0,
+      batchSize: 0,
+      lastOffset: '99',
+      highWatermark: '100',
+    });
+    expect(recordBatchSpy).toHaveBeenCalledWith(0, '100', '100');
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+
+    consumer.emit(consumer.events.END_BATCH_PROCESS, {
+      partition: 1,
+      batchSize: 0,
+      lastOffset: '100',
+      highWatermark: '101',
+    });
+    expect(recordBatchSpy).toHaveBeenCalledWith(1, '101', '101');
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('releases catch-up limit using batch.lastOffset() even when last message offset is smaller', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '50' });
+    let now = 0;
+    bridge.now = () => now;
+    bridge.sleep = jest.fn(async (ms) => { now += ms; });
+
+    await bridge.start(baseConfig, { startFrom: 'resume', catchUpLimit: 10 });
+    const consumer = __consumerInstances[__consumerInstances.length - 1];
+
+    const res0 = deliver(consumer, 0, [msg('80', 'k', 'v')], { lastOffset: () => '99' });
+    await res0.promise;
+    expect(res0.resolveOffset).toHaveBeenCalledWith('80');
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+
+    const res1 = deliver(consumer, 1, [msg('80', 'k', 'v')], { lastOffset: () => '100' });
+    await res1.promise;
+    expect(res1.resolveOffset).toHaveBeenCalledWith('80');
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('ignores stale producer.disconnect error after a new start', async () => {
+    await bridge.start(baseConfig);
+    const oldConsumer = __consumerInstances[0];
+    const oldProducer = __producerInstances[0];
+
+    let rejectOldDisconnect;
+    oldProducer.disconnect.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectOldDisconnect = reject;
+        })
+    );
+
+    oldConsumer.emit(oldConsumer.events.CRASH, { error: new Error('old crash'), restart: false });
+    await Promise.resolve();
+
+    await bridge.start(baseConfig);
+    const markLagUnknownSpy = jest.spyOn(bridge.metrics, 'markLagUnknown');
+
+    rejectOldDisconnect(new Error('old disconnect failed'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(bridge.getStatus().lastError).toBeNull();
+    expect(markLagUnknownSpy).not.toHaveBeenCalled();
+    expect(bridge.status).toBe('running');
+    await bridge.stop();
+  });
+
+  test('sets B topic guide on send TOPIC_AUTHORIZATION_FAILED while rethrowing original error', async () => {
+    const authErr = new Error('not authorized');
+    authErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+    await bridge.start(baseConfig);
+    const producer = __producerInstances[0];
+    const consumer = __consumerInstances[0];
+    producer.send.mockRejectedValueOnce(authErr);
+
+    await expect(deliver(consumer, 0, [msg('100', 'k', 'v')]).promise).rejects.toBe(authErr);
+    expect(bridge.getStatus().lastError).toBe(
+      'B 토픽 "orders-mirror"에 쓸 권한이 없습니다. B 계정에 토픽 쓰기(Write) 권한이 있는지 확인하세요.'
+    );
+    await bridge.stop();
+  });
+
+  test('sets A topic guide on CRASH auth error, and B guide only for the failed send error or its cause', async () => {
+    const authErr = new Error('not authorized');
+    authErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+
+    await bridge.start(baseConfig);
+    const consumerA = __consumerInstances[0];
+    consumerA.emit(consumerA.events.CRASH, { error: authErr, restart: false });
+    expect(bridge.getStatus().lastError).toBe(
+      'A 토픽 "orders"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.'
+    );
+
+    await bridge.start(baseConfig);
+    bridge.metrics.connections.target = 'error';
+    const consumerB = __consumerInstances[1];
+    consumerB.emit(consumerB.events.CRASH, { error: authErr, restart: false });
+    expect(bridge.getStatus().lastError).toBe(
+      'A 토픽 "orders"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.'
+    );
+
+    const sendErr = new Error('not authorized');
+    sendErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+    await bridge.start(baseConfig);
+    const consumerC = __consumerInstances[2];
+    const producerC = __producerInstances[2];
+    producerC.send.mockRejectedValueOnce(sendErr);
+    await deliver(consumerC, 0, [msg('100', 'k', 'v')]).promise.catch(() => {});
+    consumerC.emit(consumerC.events.CRASH, { error: sendErr, restart: false });
+    expect(bridge.getStatus().lastError).toBe(
+      'B 토픽 "orders-mirror"에 쓸 권한이 없습니다. B 계정에 토픽 쓰기(Write) 권한이 있는지 확인하세요.'
+    );
+
+    const wrappedErr = new Error('wrapper', { cause: sendErr });
+    wrappedErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+    await bridge.start(baseConfig);
+    const consumerD = __consumerInstances[3];
+    const producerD = __producerInstances[3];
+    producerD.send.mockRejectedValueOnce(sendErr);
+    await deliver(consumerD, 0, [msg('100', 'k', 'v')]).promise.catch(() => {});
+    consumerD.emit(consumerD.events.CRASH, { error: wrappedErr, restart: false });
+    expect(bridge.getStatus().lastError).toBe(
+      'B 토픽 "orders-mirror"에 쓸 권한이 없습니다. B 계정에 토픽 쓰기(Write) 권한이 있는지 확인하세요.'
+    );
+  });
+
+  test('sets B topic guide on CRASH for first failed send error when two sends fail', async () => {
+    const firstErr = new Error('not authorized');
+    firstErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+    const secondErr = new Error('not authorized');
+    secondErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+    producer.send.mockRejectedValueOnce(firstErr);
+    await deliver(consumer, 0, [msg('100', 'k', 'v')]).promise.catch(() => {});
+    producer.send.mockRejectedValueOnce(secondErr);
+    await deliver(consumer, 1, [msg('101', 'k', 'v')]).promise.catch(() => {});
+
+    consumer.emit(consumer.events.CRASH, { error: firstErr, restart: false });
+    expect(bridge.getStatus().lastError).toBe(
+      'B 토픽 "orders-mirror"에 쓸 권한이 없습니다. B 계정에 토픽 쓰기(Write) 권한이 있는지 확인하세요.'
+    );
+  });
+
+  test('sets B guide when CRASH wraps the same send error cause, and A guide for a different cause', async () => {
+    await bridge.start(baseConfig);
+    const consumer = __consumerInstances[0];
+    const producer = __producerInstances[0];
+
+    const root = Object.assign(new Error('auth failed'), { type: 'TOPIC_AUTHORIZATION_FAILED' });
+    const sendErr = new Error('outer', { cause: root });
+    producer.send.mockRejectedValueOnce(sendErr);
+    await deliver(consumer, 0, [msg('100', 'k', 'v')]).promise.catch(() => {});
+
+    consumer.emit(consumer.events.CRASH, {
+      error: new Error('outer again', { cause: root }),
+      restart: false,
+    });
+    expect(bridge.getStatus().lastError).toBe(
+      'B 토픽 "orders-mirror"에 쓸 권한이 없습니다. B 계정에 토픽 쓰기(Write) 권한이 있는지 확인하세요.'
+    );
+
+    await bridge.start(baseConfig);
+    const nextConsumer = __consumerInstances[__consumerInstances.length - 1];
+    const otherRoot = Object.assign(new Error('other auth failed'), {
+      type: 'TOPIC_AUTHORIZATION_FAILED',
+    });
+    nextConsumer.emit(nextConsumer.events.CRASH, {
+      error: new Error('outer other', { cause: otherRoot }),
+      restart: false,
+    });
+    expect(bridge.getStatus().lastError).toBe(
+      'A 토픽 "orders"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.'
+    );
+  });
+
+  test.each([
+    [
+      'producer.connect',
+      baseConfig,
+      (reached) => {
+        const orig = Kafka.prototype.producer;
+        let client;
+        jest.spyOn(Kafka.prototype, 'producer').mockImplementationOnce(function () {
+          client = orig.call(this);
+          client.connect.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          client.disconnect.mockReturnValue(new Promise(() => {}));
+          return client;
+        });
+        return () => client;
+      },
+    ],
+    [
+      'admin.connect',
+      baseConfig,
+      (reached) => {
+        const orig = Kafka.prototype.admin;
+        let client;
+        jest.spyOn(Kafka.prototype, 'admin').mockImplementationOnce(function () {
+          client = orig.call(this);
+          client.connect.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          client.disconnect.mockReturnValue(new Promise(() => {}));
+          return client;
+        });
+        return () => client;
+      },
+    ],
+    [
+      'fetchTopicOffsets',
+      baseConfig,
+      (reached) => {
+        const orig = Kafka.prototype.admin;
+        let client;
+        jest.spyOn(Kafka.prototype, 'admin').mockImplementationOnce(function () {
+          client = orig.call(this);
+          client.fetchTopicOffsets.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          return client;
+        });
+        return () => client;
+      },
+    ],
+    [
+      'fetchOffsets',
+      baseConfig,
+      (reached) => {
+        const orig = Kafka.prototype.admin;
+        let client;
+        jest.spyOn(Kafka.prototype, 'admin').mockImplementationOnce(function () {
+          client = orig.call(this);
+          client.fetchOffsets.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          return client;
+        });
+        return () => client;
+      },
+    ],
+    [
+      'fetchTopicMetadata',
+      { ...baseConfig, target: { ...baseConfig.target, preservePartition: true } },
+      (reached) => {
+        const orig = Kafka.prototype.admin;
+        let client;
+        jest.spyOn(Kafka.prototype, 'admin').mockImplementationOnce(function () {
+          client = orig.call(this);
+          client.fetchTopicMetadata.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          return client;
+        });
+        return () => client;
+      },
+    ],
+    [
+      'consumer.connect',
+      baseConfig,
+      (reached) => {
+        const orig = Kafka.prototype.consumer;
+        let client;
+        jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+          client = orig.call(this, opts);
+          client.connect.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          return client;
+        });
+        return () => client;
+      },
+    ],
+    [
+      'consumer.subscribe',
+      baseConfig,
+      (reached) => {
+        const orig = Kafka.prototype.consumer;
+        let client;
+        jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+          client = orig.call(this, opts);
+          client.subscribe.mockImplementation(() => {
+            reached();
+            return new Promise(() => {});
+          });
+          return client;
+        });
+        return () => client;
+      },
+    ],
+  ])('stop() cancels immediately while hung in %s', async (_name, config, setup) => {
+    let reached;
+    const reachedPromise = new Promise((resolve) => {
+      reached = resolve;
+    });
+    const getClient = setup(reached);
+
+    const startPromise = bridge.start(config);
+    await reachedPromise;
+    await bridge.stop();
+    await expect(startPromise).resolves.toBeUndefined();
+
+    expect(getClient().disconnect).toHaveBeenCalled();
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('disconnects again if a cancelled connect resolves later', async () => {
+    let resolveConnect;
+    const orig = Kafka.prototype.producer;
+    let producer;
+    jest.spyOn(Kafka.prototype, 'producer').mockImplementationOnce(function () {
+      producer = orig.call(this);
+      producer.connect.mockReturnValue(
+        new Promise((resolve) => {
+          resolveConnect = resolve;
+        })
+      );
+      return producer;
+    });
+
+    const startPromise = bridge.start(baseConfig);
+    await bridge.stop();
+    await expect(startPromise).resolves.toBeUndefined();
+
+    const callsAfterStop = producer.disconnect.mock.calls.length;
+    expect(callsAfterStop).toBeGreaterThanOrEqual(1);
+
+    resolveConnect();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(producer.disconnect.mock.calls.length).toBe(callsAfterStop + 1);
+  });
+
+  test('ignores a late rejection from a cancelled connect', async () => {
+    let rejectConnect;
+    const orig = Kafka.prototype.producer;
+    jest.spyOn(Kafka.prototype, 'producer').mockImplementationOnce(function () {
+      const producer = orig.call(this);
+      producer.connect.mockReturnValue(
+        new Promise((_, reject) => {
+          rejectConnect = reject;
+        })
+      );
+      return producer;
+    });
+
+    const startPromise = bridge.start(baseConfig);
+    await bridge.stop();
+    await expect(startPromise).resolves.toBeUndefined();
+
+    rejectConnect(new Error('late boom'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  test('still rejects when connect fails without cancellation', async () => {
+    const orig = Kafka.prototype.producer;
+    jest.spyOn(Kafka.prototype, 'producer').mockImplementationOnce(function () {
+      const producer = orig.call(this);
+      producer.connect.mockRejectedValue(new Error('connect failed'));
+      return producer;
+    });
+
+    await expect(bridge.start(baseConfig)).rejects.toThrow('connect failed');
+    expect(bridge.getStatus().status).toBe('stopped');
+    expect(bridge.getStatus().lastError).toBe('connect failed');
+  });
+
+  test('sets A topic guide when fetchTopicOffsets fails with TOPIC_AUTHORIZATION_FAILED', async () => {
+    const authErr = new Error('not authorized');
+    authErr.type = 'TOPIC_AUTHORIZATION_FAILED';
+    const origAdmin = Kafka.prototype.admin;
+    jest.spyOn(Kafka.prototype, 'admin').mockImplementation(function () {
+      const admin = origAdmin.call(this);
+      const origFetch = admin.fetchTopicOffsets;
+      admin.fetchTopicOffsets.mockImplementation(async (topic) => {
+        if (topic === 'orders') {
+          throw authErr;
+        }
+        return origFetch(topic);
+      });
+      return admin;
+    });
+
+    await expect(bridge.start(baseConfig, { startFrom: 'latest' })).rejects.toThrow(
+      'A 토픽 "orders"을 읽을 권한이 없습니다. A 계정에 토픽 읽기(Read) 권한이 있는지 확인하세요.'
+    );
+  });
+});

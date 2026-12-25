@@ -13,7 +13,13 @@ const auth = {
   username: process.env.BRIDGE_USERNAME,
   password: process.env.BRIDGE_PASSWORD,
 };
-const authEnabled = !!(auth.username && auth.password);
+const hasUsername = !!auth.username;
+const hasPassword = !!auth.password;
+if (hasUsername !== hasPassword) {
+  console.error('Set both BRIDGE_USERNAME and BRIDGE_PASSWORD, or neither. Refusing to start without authentication.');
+  process.exit(1);
+}
+const authEnabled = hasUsername && hasPassword;
 
 const store = new JobStore(CONFIG_PATH);
 const manager = new JobManager({
