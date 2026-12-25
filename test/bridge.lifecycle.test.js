@@ -739,6 +739,28 @@ describe('KafkaBridge lifecycle and safety', () => {
       await bridge.stop();
     });
 
+    test('still corrects a position beyond the first topic end after the topic grew', async () => {
+      const highs = ['100', '130'];
+      const orig = Kafka.prototype.admin;
+      jest.spyOn(Kafka.prototype, 'admin').mockImplementation(function () {
+        const admin = orig.call(this);
+        const high = highs.shift();
+        admin.fetchTopicOffsets.mockResolvedValue([{ partition: 0, offset: high, high, low: '0' }]);
+        admin.fetchOffsets.mockResolvedValue([
+          { topic: 'orders', partitions: [{ partition: 0, offset: '120' }] },
+        ]);
+        return admin;
+      });
+      commitGroupOffsets.mockRejectedValueOnce(moving());
+
+      await bridge.start(baseConfig, { startFrom: 'resume' });
+
+      expect(commitGroupOffsets).toHaveBeenCalledTimes(2);
+      expect(commitGroupOffsets.mock.calls[1][1].partitions).toEqual([{ partition: 0, offset: '100' }]);
+      expect(bridge.getMetrics().lag).toBe(30);
+      await bridge.stop();
+    });
+
     test('moves the first latest position up when it was deleted between attempts', async () => {
       const ranges = [['0', '100'], ['110', '150']];
       const orig = Kafka.prototype.admin;

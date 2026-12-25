@@ -547,7 +547,8 @@ class KafkaBridge extends EventEmitter {
             expired.push(entry);
             updates.push({ partition, offset: low });
             deletedCount += lowBig - (savedBig > 0n ? savedBig : 0n);
-          } else if (savedBig > highBig) {
+          } else if (savedBig > BigInt(latest)) {
+            // Compare with the first topic end: by a retry the topic may have grown past this position.
             nextOffset = latest;
             beyond.push({ partition, offset: latest });
             updates.push({ partition, offset: latest });
