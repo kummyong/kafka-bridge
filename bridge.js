@@ -271,6 +271,7 @@ class KafkaBridge extends EventEmitter {
     const { source, target } = config;
     const groupId = source.groupId || 'kafka-bridge-group';
     this.topics = { source: source.topic, target: target.topic };
+    let commitState = null;
 
     try {
       if (!START_POSITIONS.includes(startFrom)) {
@@ -291,6 +292,7 @@ class KafkaBridge extends EventEmitter {
         if (this.startCancelled()) return;
       }
 
+      const latestOffsets = new Map();
       for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
         try {
           const catchUpOffsets = await this.prepareGroupOffsets(
@@ -298,8 +300,10 @@ class KafkaBridge extends EventEmitter {
             groupId,
             source.topic,
             startFrom,
-            requestedCatchUpLimit
+            requestedCatchUpLimit,
+            latestOffsets
           );
+          commitState = null;
           if (requestedCatchUpLimit > 0 && Array.isArray(catchUpOffsets)) {
             const targets = new Map();
             for (const { partition, nextOffset, high } of catchUpOffsets) {
@@ -318,14 +322,8 @@ class KafkaBridge extends EventEmitter {
           }
           break;
         } catch (err) {
-          if (this.stopRequested && err && err.commitState) {
-            this.log(
-              err.commitState === 'saved'
-                ? `WARNING: stopped after the start position of group "${groupId}" was already moved (${startFrom})`
-                : `WARNING: stopped while saving the start position of group "${groupId}" (${startFrom}); it may or may not have been moved`
-            );
-          }
-          if (this.startCancelled()) return;
+          if (err && err.commitState && commitState !== 'saved') commitState = err.commitState;
+          if (this.stopRequested) throw err;
           const errType = [err && err.type, err && err.cause && err.cause.type]
             .find((t) => COORDINATOR_RETRY_TYPES.includes(t));
           if (!errType || attempt === MAX_COORDINATOR_RETRIES) {
@@ -392,6 +390,13 @@ class KafkaBridge extends EventEmitter {
       this.stats.startedAt = new Date().toISOString();
       this.log('Bridge is running');
     } catch (err) {
+      if (commitState) {
+        this.log(
+          commitState === 'saved'
+            ? `WARNING: start did not finish, but Kafka already accepted the new start position of group "${groupId}" (${startFrom}); it was not verified`
+            : `WARNING: start did not finish while saving the start position of group "${groupId}" (${startFrom}); it may or may not have been moved`
+        );
+      }
       // Once stop() is requested, any failure of the abandoned start counts as a cancellation.
       if (this.startCancelled()) return;
       this.lastError = err.message;
@@ -442,8 +447,18 @@ class KafkaBridge extends EventEmitter {
    *   messages are forwarded instead of skipped. Returns all partitions with nextOffset < high
    *   when catchUpLimit > 0 and total backlog exceeds catchUpLimit * CATCH_UP_BACKLOG_SECONDS;
    *   otherwise returns only expired-offset partitions.
+   *
+   * latestOffsets keeps the first "latest" position of each partition across retries, so messages
+   * arriving between attempts are forwarded instead of skipped.
    */
-  async prepareGroupOffsets(kafka, groupId, topic, startFrom, catchUpLimit = 0) {
+  async prepareGroupOffsets(
+    kafka,
+    groupId,
+    topic,
+    startFrom,
+    catchUpLimit = 0,
+    latestOffsets = new Map()
+  ) {
     const admin = kafka.admin();
     await this.cancellable(admin, admin.connect());
     try {
@@ -457,10 +472,17 @@ class KafkaBridge extends EventEmitter {
       }
 
       const offsets = await this.cancellable(admin, admin.fetchTopicOffsets(topic));
+      for (const { partition, high } of offsets) {
+        const first = latestOffsets.get(partition);
+        // A lower end means the topic was recreated, so the first position no longer exists.
+        if (first === undefined || BigInt(high) < BigInt(first)) latestOffsets.set(partition, high);
+      }
 
       if (startFrom !== 'resume') {
-        const targetField = startFrom === 'earliest' ? 'low' : 'high';
-        const partitions = offsets.map((o) => ({ partition: o.partition, offset: o[targetField] }));
+        const partitions = offsets.map(({ partition, low }) => ({
+          partition,
+          offset: startFrom === 'earliest' ? low : latestOffsets.get(partition),
+        }));
         await commitGroupOffsets(kafka, {
           admin,
           groupId,
@@ -472,7 +494,7 @@ class KafkaBridge extends EventEmitter {
 
         const seeds = offsets.map(({ partition, high, low }) => ({
           partition,
-          nextOffset: startFrom === 'earliest' ? low : high,
+          nextOffset: startFrom === 'earliest' ? low : latestOffsets.get(partition),
           highWatermark: high,
         }));
         this.metrics.seedPartitions(seeds);
@@ -496,11 +518,12 @@ class KafkaBridge extends EventEmitter {
         const highBig = BigInt(high);
         const lowBig = BigInt(low);
         const saved = committedByPartition.get(partition);
+        const latest = latestOffsets.get(partition);
         let nextOffset;
         if (saved === undefined || saved === '-1') {
-          nextOffset = high;
-          missing.push({ partition, offset: high });
-          updates.push({ partition, offset: high });
+          nextOffset = latest;
+          missing.push({ partition, offset: latest });
+          updates.push({ partition, offset: latest });
         } else {
           const savedBig = BigInt(saved);
           if (savedBig < lowBig) {
@@ -509,9 +532,9 @@ class KafkaBridge extends EventEmitter {
             updates.push({ partition, offset: low });
             deletedCount += lowBig - (savedBig > 0n ? savedBig : 0n);
           } else if (savedBig > highBig) {
-            nextOffset = high;
-            beyond.push({ partition, offset: high });
-            updates.push({ partition, offset: high });
+            nextOffset = latest;
+            beyond.push({ partition, offset: latest });
+            updates.push({ partition, offset: latest });
           } else {
             nextOffset = saved;
           }

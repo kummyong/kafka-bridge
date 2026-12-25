@@ -652,7 +652,7 @@ describe('KafkaBridge lifecycle and safety', () => {
   });
 
   test.each([
-    ['saved', 'was already moved (latest)'],
+    ['saved', 'already accepted the new start position'],
     ['unknown', 'may or may not have been moved'],
     [null, null],
   ])('logs the start position state when stopped during the commit (%s)', async (commitState, text) => {
@@ -672,6 +672,72 @@ describe('KafkaBridge lifecycle and safety', () => {
     if (text) expect(warnings[0]).toContain(text);
     expect(bridge.getStatus().status).toBe('stopped');
     expect(bridge.getStatus().lastError).toBeNull();
+  });
+
+  describe('retrying after a coordinator error', () => {
+    const moving = (extra) =>
+      Object.assign(new Error('moving'), { type: 'NOT_COORDINATOR_FOR_GROUP' }, extra);
+    const setHighs = (...highs) => {
+      const orig = Kafka.prototype.admin;
+      jest.spyOn(Kafka.prototype, 'admin').mockImplementation(function () {
+        const admin = orig.call(this);
+        const high = highs.length > 1 ? highs.shift() : highs[0];
+        admin.fetchTopicOffsets.mockResolvedValue([{ partition: 0, offset: high, high, low: '0' }]);
+        admin.fetchOffsets.mockResolvedValue([
+          { topic: 'orders', partitions: [{ partition: 0, offset: '-1' }] },
+        ]);
+        return admin;
+      });
+    };
+
+    beforeEach(() => {
+      bridge.coordinatorRetryDelayMs = 0;
+    });
+
+    test.each([
+      ['latest', ['100', '120'], '100'],
+      ['resume', ['100', '120'], '100'],
+      ['latest', ['100', '30'], '30'],
+    ])('%s with topic ends %j starts at %s', async (startFrom, highs, expected) => {
+      setHighs(...highs);
+      commitGroupOffsets.mockRejectedValueOnce(
+        moving({ type: 'REQUEST_TIMED_OUT', commitState: 'unknown' })
+      );
+
+      await bridge.start(baseConfig, { startFrom });
+
+      expect(commitGroupOffsets).toHaveBeenCalledTimes(2);
+      expect(commitGroupOffsets.mock.calls[1][1].partitions).toEqual([
+        { partition: 0, offset: expected },
+      ]);
+      await bridge.stop();
+    });
+
+    test('warns when a later attempt fails after an unconfirmed commit', async () => {
+      const lines = [];
+      bridge.on('log', (line) => lines.push(line));
+      commitGroupOffsets
+        .mockRejectedValueOnce(moving({ commitState: 'unknown' }))
+        .mockRejectedValueOnce(new Error('still in use'));
+
+      await expect(bridge.start(baseConfig, { startFrom: 'latest' })).rejects.toThrow('still in use');
+
+      const warnings = lines.filter((line) => line.includes('WARNING'));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('may or may not have been moved');
+      expect(bridge.getStatus().lastError).toBe('still in use');
+    });
+
+    test('does not warn when a later attempt saves the start position', async () => {
+      const lines = [];
+      bridge.on('log', (line) => lines.push(line));
+      commitGroupOffsets.mockRejectedValueOnce(moving({ commitState: 'unknown' }));
+
+      await bridge.start(baseConfig, { startFrom: 'latest' });
+
+      expect(lines.filter((line) => line.includes('WARNING'))).toHaveLength(0);
+      await bridge.stop();
+    });
   });
 
   describe('stop() while consumer.run is joining', () => {

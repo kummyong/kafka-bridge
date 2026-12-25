@@ -413,6 +413,37 @@ describe('commitGroupOffsets', () => {
     await expect(promise).rejects.toThrow('Start cancelled by stop request');
   });
 
+  test('reports what is known about the commit when saving fails without a stop', async () => {
+    const lost = createFakeKafka();
+    lost.consumer.commitOffsets.mockRejectedValueOnce(new Error('response lost'));
+    await expect(
+      commitGroupOffsets(lost.kafka, { ...baseArgs, admin: lost.admin })
+    ).rejects.toMatchObject({ message: 'response lost', commitState: 'unknown' });
+
+    const unverified = createFakeKafka();
+    unverified.admin.fetchOffsets.mockRejectedValueOnce(new Error('lookup failed'));
+    await expect(
+      commitGroupOffsets(unverified.kafka, { ...baseArgs, admin: unverified.admin })
+    ).rejects.toMatchObject({ message: 'lookup failed', commitState: 'saved' });
+
+    const mismatched = createFakeKafka({ savedOffsets: [] });
+    await expect(
+      commitGroupOffsets(mismatched.kafka, { ...baseArgs, admin: mismatched.admin })
+    ).rejects.toMatchObject({ commitState: 'unknown' });
+
+    const denied = createFakeKafka();
+    denied.consumer.commitOffsets.mockRejectedValueOnce(
+      Object.assign(new Error('not authorized'), { type: 'TOPIC_AUTHORIZATION_FAILED' })
+    );
+    const deniedErr = await commitGroupOffsets(denied.kafka, { ...baseArgs, admin: denied.admin }).catch((e) => e);
+    expect(deniedErr.isTopicGuide).toBe(true);
+    expect(deniedErr.commitState).toBeUndefined();
+
+    const inUse = createFakeKafka({ groupState: 'Stable' });
+    const err = await commitGroupOffsets(inUse.kafka, { ...baseArgs, admin: inUse.admin }).catch((e) => e);
+    expect(err.commitState).toBeUndefined();
+  });
+
   test('rejects without creating a consumer when signal is already aborted', async () => {
     const { kafka, admin } = createFakeKafka();
     const controller = new AbortController();

@@ -36,15 +36,15 @@ async function commitGroupOffsets(
   let leaving = false;
   let runPromise = null;
   let commitPromise = null;
-  // null: nothing sent yet, 'unknown': commit sent without a confirmed result, 'saved': confirmed.
+  // null: nothing sent yet, 'unknown': sent without a confirmed result, 'saved': Kafka accepted the
+  // commit, which does not mean that the fetchOffsets check below passed.
   let commitState = null;
   let finish;
   let timer = null;
   let graceTimer = null;
   let commitWaitTimer = null;
 
-  // A commit that was already sent cannot be taken back, so report what is known about it.
-  const cancel = () => finish(Object.assign(new Error(CANCEL_MESSAGE), { commitState }));
+  const cancel = () => finish(new Error(CANCEL_MESSAGE));
 
   const onAbort = () => {
     if (!runPromise || disconnected) {
@@ -220,6 +220,7 @@ async function commitGroupOffsets(
       .map(({ partition }) => partition);
 
     if (mismatched.length > 0) {
+      commitState = 'unknown';
       throw new Error(
         `Start position of group "${groupId}" was not saved for partition(s) ${mismatched.join(', ')}`
       );
@@ -239,7 +240,11 @@ async function commitGroupOffsets(
     if (!disconnected && !joining && !cancelling) {
       disconnectWithoutWaiting(consumer);
     }
-    throw withTopicGuide(err, { side: 'A', topic });
+    const failure = withTopicGuide(err, { side: 'A', topic });
+    // A commit that was already sent cannot be taken back, so report what is known about it.
+    // Without permission on the topic Kafka rejects the commit, so nothing was moved.
+    if (commitState && !failure.isTopicGuide) failure.commitState = commitState;
+    throw failure;
   }
 }
 
