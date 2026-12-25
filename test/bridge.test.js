@@ -543,4 +543,195 @@ describe('KafkaBridge', () => {
 
     expect(bridge.status).toBe('stopped');
   });
+
+  test('start() retries prepareGroupOffsets on transient coordinator error type and succeeds', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    bridge.coordinatorRetryDelayMs = 0;
+    let calls = 0;
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      calls += 1;
+      if (calls <= 2) {
+        const err = new Error('This is not the correct coordinator for this group');
+        err.type = 'NOT_COORDINATOR_FOR_GROUP';
+        a.fetchOffsets.mockRejectedValueOnce(err);
+      }
+      return a;
+    };
+    try {
+      await bridge.start(baseConfig);
+    } finally {
+      Kafka.prototype.admin = origAdmin;
+    }
+    expect(calls).toBe(3);
+    expect(bridge.status).toBe('running');
+    expect(bridge.lastError).toBeNull();
+    expect(__adminInstances).toHaveLength(3);
+    for (const a of __adminInstances) {
+      expect(a.disconnect).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test('start() retries prepareGroupOffsets when coordinator error is wrapped in cause', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    bridge.coordinatorRetryDelayMs = 0;
+    let calls = 0;
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      calls += 1;
+      if (calls === 1) {
+        const cause = new Error('The group coordinator is not available');
+        cause.type = 'GROUP_COORDINATOR_NOT_AVAILABLE';
+        const err = new Error('Number of retries exceeded');
+        err.cause = cause;
+        a.fetchOffsets.mockRejectedValueOnce(err);
+      }
+      return a;
+    };
+    try {
+      await bridge.start(baseConfig);
+    } finally {
+      Kafka.prototype.admin = origAdmin;
+    }
+    expect(calls).toBe(2);
+    expect(bridge.status).toBe('running');
+    expect(bridge.lastError).toBeNull();
+  });
+
+  test('start() gives up after 10 coordinator error attempts and records lastError', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    bridge.coordinatorRetryDelayMs = 0;
+    let calls = 0;
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      calls += 1;
+      const err = new Error('The group is loading');
+      err.type = 'GROUP_LOAD_IN_PROGRESS';
+      a.fetchOffsets.mockRejectedValueOnce(err);
+      return a;
+    };
+    try {
+      await expect(bridge.start(baseConfig)).rejects.toThrow('The group is loading');
+    } finally {
+      Kafka.prototype.admin = origAdmin;
+    }
+    expect(calls).toBe(10);
+    expect(bridge.status).toBe('stopped');
+    expect(bridge.lastError).toBe('The group is loading');
+  });
+
+  test('start() does not retry non-coordinator errors', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    bridge.coordinatorRetryDelayMs = 0;
+    let calls = 0;
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      calls += 1;
+      const err = new Error('Authorization failed');
+      err.type = 'GROUP_AUTHORIZATION_FAILED';
+      a.fetchOffsets.mockRejectedValueOnce(err);
+      return a;
+    };
+    try {
+      await expect(bridge.start(baseConfig)).rejects.toThrow('Authorization failed');
+    } finally {
+      Kafka.prototype.admin = origAdmin;
+    }
+    expect(calls).toBe(1);
+    expect(bridge.status).toBe('stopped');
+  });
+
+  test('stop() before the coordinator retry wait cancels start cleanly', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    bridge.coordinatorRetryDelayMs = 20;
+    let onFirstFail;
+    const firstFail = new Promise((resolve) => {
+      onFirstFail = resolve;
+    });
+    let calls = 0;
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      calls += 1;
+      const err = new Error('This is not the correct coordinator for this group');
+      err.type = 'NOT_COORDINATOR_FOR_GROUP';
+      a.fetchOffsets.mockImplementationOnce(() => {
+        onFirstFail();
+        return Promise.reject(err);
+      });
+      return a;
+    };
+    try {
+      const startPromise = bridge.start(baseConfig);
+      await firstFail;
+      await bridge.stop();
+      await expect(startPromise).resolves.toBeUndefined();
+    } finally {
+      Kafka.prototype.admin = origAdmin;
+    }
+    expect(calls).toBe(1);
+    expect(bridge.status).toBe('stopped');
+    expect(__consumerInstances).toHaveLength(0);
+    expect(bridge.lastError).toBeNull();
+  });
+
+  test('stop() during coordinator retry wait cancels start cleanly', async () => {
+    const { Kafka } = require('kafkajs');
+    const origAdmin = Kafka.prototype.admin;
+    const origProducer = Kafka.prototype.producer;
+    bridge.coordinatorRetryDelayMs = 20;
+    let calls = 0;
+    const admins = [];
+    const producers = [];
+    Kafka.prototype.admin = function admin() {
+      const a = origAdmin.call(this);
+      calls += 1;
+      admins.push(a);
+      const err = new Error('This is not the correct coordinator for this group');
+      err.type = 'NOT_COORDINATOR_FOR_GROUP';
+      a.fetchOffsets.mockImplementationOnce(() => Promise.reject(err));
+      return a;
+    };
+    Kafka.prototype.producer = function producer() {
+      const p = origProducer.call(this);
+      producers.push(p);
+      return p;
+    };
+    const logs = [];
+    let stopPromise = null;
+    const onLog = (entry) => {
+      const msg = typeof entry === 'string' ? entry : (entry && entry.message) || '';
+      logs.push(msg);
+      if (!stopPromise && msg.includes('Coordinator not ready')) {
+        stopPromise = bridge.stop();
+      }
+    };
+    bridge.on('log', onLog);
+    try {
+      const startPromise = bridge.start(baseConfig);
+      await expect(startPromise).resolves.toBeUndefined();
+      expect(stopPromise).not.toBeNull();
+      await stopPromise;
+    } finally {
+      bridge.removeListener('log', onLog);
+      Kafka.prototype.admin = origAdmin;
+      Kafka.prototype.producer = origProducer;
+    }
+    expect(calls).toBe(1);
+    expect(bridge.status).toBe('stopped');
+    expect(__consumerInstances).toHaveLength(0);
+    expect(bridge.lastError).toBeNull();
+    expect(logs.some((msg) => msg.includes('Start cancelled by stop request'))).toBe(true);
+    expect(admins.length).toBeGreaterThan(0);
+    for (const a of admins) {
+      expect(a.disconnect).toHaveBeenCalled();
+    }
+    for (const p of producers) {
+      expect(p.disconnect).toHaveBeenCalled();
+    }
+  });
 });

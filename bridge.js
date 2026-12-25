@@ -6,6 +6,12 @@ const MAX_PREVIEW_LENGTH = 500;
 // Upper bound on messages per producer.send; offsets are resolved after each chunk.
 const MAX_SEND_BATCH = 500;
 const START_POSITIONS = ['resume', 'latest', 'earliest'];
+const MAX_COORDINATOR_RETRIES = 10;
+const COORDINATOR_RETRY_TYPES = [
+  'NOT_COORDINATOR_FOR_GROUP',
+  'GROUP_COORDINATOR_NOT_AVAILABLE',
+  'GROUP_LOAD_IN_PROGRESS',
+];
 
 function toPreview(buffer) {
   if (buffer === null || buffer === undefined) return null;
@@ -64,6 +70,7 @@ class KafkaBridge extends EventEmitter {
     this.recentMessages = [];
     this.startPromise = null;
     this.stopRequested = false;
+    this.coordinatorRetryDelayMs = 1000;
   }
 
   log(message) {
@@ -135,7 +142,30 @@ class KafkaBridge extends EventEmitter {
         await this.checkPartitionCounts(sourceKafka, source.topic, targetKafka, target.topic);
       }
 
-      await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+      for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
+        try {
+          await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+          break;
+        } catch (err) {
+          const errType = [err && err.type, err && err.cause && err.cause.type]
+            .find((t) => COORDINATOR_RETRY_TYPES.includes(t));
+          if (!errType || attempt === MAX_COORDINATOR_RETRIES) {
+            throw err;
+          }
+          if (this.stopRequested) {
+            this.log('Start cancelled by stop request');
+            return;
+          }
+          this.log(
+            `Coordinator not ready (${errType}, attempt ${attempt}/${MAX_COORDINATOR_RETRIES}); retrying in ${this.coordinatorRetryDelayMs}ms`
+          );
+          await new Promise((resolve) => setTimeout(resolve, this.coordinatorRetryDelayMs));
+          if (this.stopRequested) {
+            this.log('Start cancelled by stop request');
+            return;
+          }
+        }
+      }
 
       this.consumer = sourceKafka.consumer({ groupId });
       this.consumer.on(this.consumer.events.CRASH, ({ payload }) => this.handleCrash(payload));
