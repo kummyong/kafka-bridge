@@ -2,138 +2,943 @@
 <html lang="ko">
 <head>
 <meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Kafka Bridge</title>
 <style>
+  :root {
+    --series-rate: #257de0;
+    --series-lag: #6a4ce2;
+    --grid: #e6e6e6;
+    --text-primary: #1a1a1a;
+    --text-secondary: #666;
+    --surface: #fff;
+    --border: #e2e5e9;
+  }
   * { box-sizing: border-box; }
-  body { font-family: -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; margin: 0; padding: 24px; color: #1a1a1a; }
-  h1 { font-size: 20px; margin-bottom: 4px; }
-  .sub { color: #666; margin-bottom: 20px; font-size: 13px; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  .card { background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; }
-  .card h2 { font-size: 15px; margin: 0 0 12px; }
-  label { display: block; font-size: 12px; color: #555; margin: 10px 0 4px; }
-  input, select { width: 100%; padding: 6px 8px; font-size: 13px; border: 1px solid #ccc; border-radius: 4px; }
-  .row { display: flex; gap: 10px; align-items: center; }
-  .row label { margin: 0; }
-  .checkbox-row { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
-  .checkbox-row input { width: auto; }
-  .actions { margin-top: 20px; display: flex; gap: 10px; align-items: center; }
-  button { padding: 8px 16px; font-size: 13px; border: none; border-radius: 4px; cursor: pointer; }
-  #saveBtn { background: #2563eb; color: #fff; }
-  #startBtn { background: #16a34a; color: #fff; }
-  #stopBtn { background: #dc2626; color: #fff; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  #statusBadge { font-size: 12px; padding: 4px 10px; border-radius: 12px; font-weight: 600; }
-  .st-stopped { background: #eee; color: #555; }
-  .st-running { background: #dcfce7; color: #166534; }
-  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; }
-  .st-error { background: #fee2e2; color: #991b1b; }
-  .stats { margin-top: 16px; font-size: 13px; color: #333; display: flex; gap: 20px; }
-  #logBox { margin-top: 20px; background: #0f172a; color: #d1d5db; font-family: monospace; font-size: 12px; padding: 12px; border-radius: 8px; height: 220px; overflow-y: auto; white-space: pre-wrap; }
-  #msgTable { width: 100%; border-collapse: collapse; margin-top: 8px; background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden; font-size: 12px; }
-  #msgTable th, #msgTable td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #eee; }
-  #msgTable th { background: #f4f5f7; font-weight: 600; color: #555; }
-  #msgTable td.key, #msgTable td.val { font-family: monospace; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [hidden] { display: none !important; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    background: var(--surface);
+    color: var(--text-primary);
+    margin: 0;
+    padding: 16px 20px 40px;
+    line-height: 1.45;
+    font-size: 13px;
+  }
+  .page {
+    max-width: 1000px;
+    margin: 0 auto;
+  }
+  body.view-list .detail-only { display: none !important; }
+  body.view-detail .list-only { display: none !important; }
+  body.view-detail li.job-row:not(.selected) { display: none !important; }
+
+  button, input, select {
+    font-family: inherit;
+    font-size: 13px;
+  }
+  button {
+    height: 32px;
+    padding: 0 12px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+  input:not([type="checkbox"]), select {
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #fff;
+    color: var(--text-primary);
+  }
+  input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    cursor: pointer;
+  }
+  input:disabled, select:disabled {
+    background: #f8fafc;
+    color: #94a3b8;
+    cursor: not-allowed;
+  }
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  details > summary:focus-visible,
+  .chart-box:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-start { background: #16a34a; color: #fff; }
+  .btn-stop { background: #dc2626; color: #fff; }
+  .btn-danger { background: #dc2626; color: #fff; }
+  .btn-plain { background: #fff; color: var(--text-primary); border-color: #cbd5e1; }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .st-stopped { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
+  .st-running { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; border-color: #fef08a; }
+  .st-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+
+  .top-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px 16px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 {
+    font-size: 18px;
+    font-weight: 700;
+    margin: 0;
+    line-height: 32px;
+    white-space: nowrap;
+  }
+  #clusterForm {
+    flex: 1 1 560px;
+    min-width: 0;
+  }
+  .cluster-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+  .inline-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  #src-brokers, #tgt-brokers {
+    width: 170px;
+    max-width: 100%;
+  }
+  .arrow {
+    color: var(--text-secondary);
+    font-size: 13px;
+  }
+  .lock-text {
+    font-size: 12px;
+    color: #854d0e;
+  }
+  #authPanel {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .auth-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+  }
+  .auth-tag {
+    font-size: 12px;
+    font-weight: 700;
+    width: 16px;
+    color: var(--text-secondary);
+  }
+  .check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .auth-row input:not([type="checkbox"]) {
+    width: 140px;
+  }
+  .auth-row select {
+    width: 145px;
+  }
+
+  .msg {
+    margin: 8px 0 0;
+    font-size: 13px;
+  }
+  .msg:empty { display: none; }
+  .msg.error { color: #b91c1c; }
+  .msg.ok { color: #15803d; }
+
+  .form-msg {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: #b91c1c;
+  }
+  .form-msg:empty { display: none; }
+  .form-msg.ok { color: #15803d; }
+
+  .notice {
+    margin: 10px 0 0;
+    padding: 8px 12px;
+    background: #fff7ed;
+    border: 1px solid #fed7aa;
+    border-radius: 6px;
+    color: #9a3412;
+    font-size: 13px;
+  }
+
+  #summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 28px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .bulk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    max-width: 100%;
+  }
+
+  .btn-outline-start,
+  .btn-outline-stop {
+    background: #ffffff;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.2;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-outline-start {
+    color: #15803d;
+    border: 1px solid #15803d;
+  }
+  .btn-outline-start:hover:not(:disabled) {
+    background: #f0fdf4;
+  }
+  .btn-outline-stop {
+    color: #b91c1c;
+    border: 1px solid #b91c1c;
+  }
+  .btn-outline-stop:hover:not(:disabled) {
+    background: #fef2f2;
+  }
+  .btn-outline-start:disabled,
+  .btn-outline-stop:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .sum-item {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+  }
+  .sum-val {
+    font-size: 22px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+  }
+  .sum-lbl {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  #addForm {
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .add-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .add-bar {
+    flex-wrap: wrap;
+  }
+  #addInput {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+  .add-group-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  #addGroup {
+    width: 170px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .add-hint {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .back-row {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  #jobsList {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  li.job-row {
+    border-bottom: 1px solid var(--border);
+  }
+  .job-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 72px 110px 90px 90px 72px 34px;
+    grid-template-areas: "title badge spark rate lag action gear";
+    align-items: center;
+    gap: 8px;
+    padding: 10px 0;
+  }
+  .job-title {
+    grid-area: title;
+    min-width: 0;
+  }
+  .job-name-btn {
+    height: auto;
+    background: none;
+    border: 0;
+    padding: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    display: inline;
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .job-name-btn:hover { color: #2563eb; text-decoration: underline; }
+  .job-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #fef9c3;
+    color: #854d0e;
+    border: 1px solid #fef08a;
+    border-radius: 4px;
+    vertical-align: middle;
+  }
+  .job-topics {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .job-group {
+    font-size: 11px;
+    color: var(--text-secondary);
+    opacity: 0.85;
+    margin-top: 2px;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .job-start-confirm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    background: #fefce8;
+    border: 1px solid #fef08a;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: #854d0e;
+  }
+  #startAllConfirm {
+    margin: 10px 0;
+  }
+
+  #startAllConfirmText {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    line-height: 1.45;
+  }
+  .job-error {
+    font-size: 12px;
+    color: #b91c1c;
+    margin-top: 2px;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .job-main > .badge { grid-area: badge; justify-self: start; }
+  .job-spark {
+    grid-area: spark;
+    height: 24px;
+    display: flex;
+    align-items: center;
+  }
+  .job-spark svg { display: block; width: 100%; height: 24px; }
+  .job-rate {
+    grid-area: rate;
+    text-align: right;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .job-lag {
+    grid-area: lag;
+    text-align: right;
+    font-size: 13px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .job-action {
+    grid-area: action;
+    width: 72px;
+    padding: 0 8px;
+  }
+  .job-gear {
+    grid-area: gear;
+    width: 34px;
+    padding: 0;
+    font-size: 15px;
+  }
+
+  .job-options {
+    background: #f8fafc;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+  }
+  .opt-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .opt-line label,
+  .opt-form label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .opt-start { width: 150px; }
+  .opt-limit { width: 96px; }
+  .opt-hint {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .opt-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .opt-form input { width: 150px; }
+  .opt-confirm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: #991b1b;
+  }
+  .opt-msg {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: #b91c1c;
+  }
+  .opt-msg:empty { display: none; }
+
+  .empty-note {
+    margin: 14px 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  #jobDetail {
+    padding-top: 8px;
+  }
+  #idleNote {
+    margin: 12px 0;
+    padding: 12px 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+  }
+  .metrics-bar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px 0 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .metric-item { min-width: 0; }
+  .metric-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .metric-val-row {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .metric-val {
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+  }
+  .metric-unit {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .metric-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+  .metric-note:empty { display: none; }
+
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .chart-head {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin: 0 0 6px;
+  }
+  .chart-box {
+    position: relative;
+    height: 180px;
+    width: 100%;
+  }
+  .chart-tip {
+    position: absolute;
+    pointer-events: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    color: var(--text-primary);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    white-space: nowrap;
+    z-index: 10;
+  }
+
+  details {
+    border-bottom: 1px solid var(--border);
+  }
+  details details {
+    border-top: 1px solid var(--border);
+    border-bottom: 0;
+    margin-top: 12px;
+  }
+  details > summary {
+    cursor: pointer;
+    padding: 12px 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    user-select: none;
+  }
+  .details-body {
+    padding: 0 0 14px;
+  }
+
+  .conn-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 20px;
+    margin-bottom: 14px;
+  }
+  .conn-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .conn-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .conn-meta {
+    font-size: 13px;
+    color: var(--text-primary);
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .conn {
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .conn-connected { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+  .conn-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+  .conn-disconnected { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
+
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid #eee;
+    white-space: nowrap;
+  }
+  th {
+    background: #f8f9fb;
+    font-weight: 600;
+    color: #555;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+
+  #msgTable { font-size: 12px; }
+  #msgTable td.key, #msgTable td.val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   #msgTable td.status-forwarded { color: #16a34a; }
   #msgTable td.status-error { color: #dc2626; }
   #msgTable td.status-consumed { color: #854d0e; }
-  .hint { font-size: 11px; color: #888; margin: 2px 0 0 22px; }
-  .msg { margin-top: 10px; font-size: 13px; }
-  .msg.error { color: #dc2626; }
-  .msg.ok { color: #16a34a; }
+
+  #logBox {
+    margin-top: 12px;
+    background: #0f172a;
+    color: #d1d5db;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    padding: 12px;
+    border-radius: 6px;
+    height: 200px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  @media (max-width: 720px) {
+    body { padding: 12px 12px 32px; }
+    .add-group-label { flex: 1 1 auto; }
+    #addGroup { flex: 1 1 auto; width: auto; }
+    .job-main {
+      grid-template-columns: minmax(0, 1fr) auto 72px 34px;
+      grid-template-areas:
+        "title badge action gear"
+        "spark rate lag lag";
+      gap: 6px 8px;
+    }
+    .job-spark { width: 100px; }
+    .job-rate, .job-lag { text-align: left; }
+    .chart-grid { grid-template-columns: 1fr; }
+    .conn-grid { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 480px) {
+    #src-brokers, #tgt-brokers { width: 130px; }
+    #summary { gap: 12px 18px; }
+    .bulk-actions { margin-left: 0; width: 100%; }
+    .sum-val { font-size: 18px; }
+    .metric-val { font-size: 17px; }
+    .metric-unit { display: none; }
+    .job-main {
+      grid-template-columns: minmax(0, 1fr) auto 64px 32px;
+    }
+    .job-action { width: 64px; }
+    .job-gear { width: 32px; }
+  }
 </style>
 </head>
-<body>
-  <h1>Kafka Bridge</h1>
-  <div class="sub">클러스터 A(source)에서 메시지를 수신하여 클러스터 B(target)로 전달합니다.</div>
+<body class="view-list">
+  <div class="page">
+    <header class="top-bar">
+      <h1>Kafka Bridge</h1>
+      <form id="clusterForm">
+        <div class="cluster-main">
+          <label class="inline-field" for="src-brokers">A 운영 (읽기만) <input id="src-brokers" placeholder="localhost:9092" autocomplete="off" /></label>
+          <span class="arrow" aria-hidden="true">→</span>
+          <label class="inline-field" for="tgt-brokers">B 받는 쪽 (쓰기) <input id="tgt-brokers" placeholder="localhost:9093" autocomplete="off" /></label>
+          <button id="authBtn" class="btn-plain" type="button" aria-expanded="false" aria-controls="authPanel">로그인 없음</button>
+          <button id="saveClustersBtn" class="btn-primary" type="submit" hidden>저장</button>
+          <button id="resetClustersBtn" class="btn-plain" type="button" hidden>되돌리기</button>
+          <span id="clusterLockNote" class="lock-text" hidden>주소를 바꾸려면 작업을 모두 중지하세요</span>
+        </div>
+        <div id="authPanel" hidden>
+          <div class="auth-row">
+            <span class="auth-tag">A</span>
+            <label class="check-label" for="src-ssl"><input type="checkbox" id="src-ssl" /> SSL</label>
+            <label class="sr-only" for="src-sasl-mechanism">A 인증 방식</label>
+            <select id="src-sasl-mechanism">
+              <option value="none">인증 없음</option>
+              <option value="plain">PLAIN</option>
+              <option value="scram-sha-256">SCRAM-SHA-256</option>
+              <option value="scram-sha-512">SCRAM-SHA-512</option>
+            </select>
+            <label class="sr-only" for="src-sasl-username">A 아이디</label>
+            <input id="src-sasl-username" placeholder="아이디" autocomplete="off" />
+            <label class="sr-only" for="src-sasl-password">A 비밀번호</label>
+            <input id="src-sasl-password" type="password" placeholder="비밀번호" autocomplete="new-password" />
+          </div>
+          <div class="auth-row">
+            <span class="auth-tag">B</span>
+            <label class="check-label" for="tgt-ssl"><input type="checkbox" id="tgt-ssl" /> SSL</label>
+            <label class="sr-only" for="tgt-sasl-mechanism">B 인증 방식</label>
+            <select id="tgt-sasl-mechanism">
+              <option value="none">인증 없음</option>
+              <option value="plain">PLAIN</option>
+              <option value="scram-sha-256">SCRAM-SHA-256</option>
+              <option value="scram-sha-512">SCRAM-SHA-512</option>
+            </select>
+            <label class="sr-only" for="tgt-sasl-username">B 아이디</label>
+            <input id="tgt-sasl-username" placeholder="아이디" autocomplete="off" />
+            <label class="sr-only" for="tgt-sasl-password">B 비밀번호</label>
+            <input id="tgt-sasl-password" type="password" placeholder="비밀번호" autocomplete="new-password" />
+          </div>
+        </div>
+        <p id="clusterFormMsg" class="form-msg" role="alert"></p>
+      </form>
+    </header>
 
-  <div class="grid">
-    <div class="card">
-      <h2>Source Cluster (A)</h2>
-      <label>Brokers (콤마로 구분, 예: host1:9092,host2:9092)</label>
-      <input id="src-brokers" placeholder="localhost:9092" />
-      <label>Topic</label>
-      <input id="src-topic" placeholder="source-topic" />
-      <label>Consumer Group ID</label>
-      <input id="src-group" placeholder="kafka-bridge-group" />
-      <label for="src-start-from">시작 위치 (시작 버튼을 누를 때 적용)</label>
-      <select id="src-start-from">
-        <option value="resume">이어서 — 마지막으로 처리한 다음부터 (새 그룹이면 최신부터)</option>
-        <option value="latest">최신부터 — 시작 시점 이후 들어오는 메시지만</option>
-        <option value="earliest">처음부터 — 토픽에 남아 있는 가장 오래된 메시지부터</option>
-      </select>
-      <div class="hint" style="margin-left:0">최신부터/처음부터는 그룹의 오프셋을 옮깁니다. 서버 재시작 시 자동 시작과 장애 후 자동 복구는 항상 "이어서"로 동작합니다.</div>
-      <div class="checkbox-row">
-        <input type="checkbox" id="src-ssl" />
-        <label style="margin:0">SSL 사용</label>
+    <div id="msg" class="msg" role="status" aria-live="polite"></div>
+    <div id="metricsNotice" class="notice" role="alert" hidden>서버에서 지표 데이터를 가져오지 못했습니다. 연결 상태를 확인하세요.</div>
+
+    <div id="summary" class="list-only">
+      <div class="sum-item">
+        <span id="sum-running" class="sum-val">0</span>
+        <span class="sum-lbl">실행 중</span>
       </div>
-      <label>SASL Mechanism</label>
-      <select id="src-sasl-mechanism">
-        <option value="none">없음</option>
-        <option value="plain">PLAIN</option>
-        <option value="scram-sha-256">SCRAM-SHA-256</option>
-        <option value="scram-sha-512">SCRAM-SHA-512</option>
-      </select>
-      <label>Username</label>
-      <input id="src-sasl-username" />
-      <label>Password</label>
-      <input id="src-sasl-password" type="password" />
+      <div class="sum-item">
+        <span id="sum-rate" class="sum-val">0</span>
+        <span class="sum-lbl">건/초</span>
+      </div>
+      <div class="sum-item">
+        <span id="sum-lag" class="sum-val">0</span>
+        <span class="sum-lbl">밀림</span>
+      </div>
+      <div id="bulkActions" class="bulk-actions" hidden>
+        <button id="startAllBtn" class="btn-outline-start" type="button">전체 시작</button>
+        <button id="stopAllBtn" class="btn-outline-stop" type="button">전체 중단</button>
+      </div>
     </div>
 
-    <div class="card">
-      <h2>Target Cluster (B)</h2>
-      <label>Brokers (콤마로 구분)</label>
-      <input id="tgt-brokers" placeholder="localhost:9093" />
-      <label>Topic</label>
-      <input id="tgt-topic" placeholder="target-topic" />
-      <div class="checkbox-row">
-        <input type="checkbox" id="tgt-ssl" />
-        <label style="margin:0">SSL 사용</label>
-      </div>
-      <div class="checkbox-row">
-        <input type="checkbox" id="tgt-preserve-timestamp" />
-        <label style="margin:0" for="tgt-preserve-timestamp">원본 timestamp 유지</label>
-      </div>
-      <div class="hint">오래된 메시지를 옮기면 타겟 토픽의 보존 기간(retention)에 걸려 바로 삭제될 수 있습니다.</div>
-      <div class="checkbox-row">
-        <input type="checkbox" id="tgt-preserve-partition" />
-        <label style="margin:0" for="tgt-preserve-partition">원본 파티션 번호 유지</label>
-      </div>
-      <div class="hint">타겟 토픽의 파티션 수가 소스 이상이어야 합니다(시작 시 확인).</div>
-      <label>SASL Mechanism</label>
-      <select id="tgt-sasl-mechanism">
-        <option value="none">없음</option>
-        <option value="plain">PLAIN</option>
-        <option value="scram-sha-256">SCRAM-SHA-256</option>
-        <option value="scram-sha-512">SCRAM-SHA-512</option>
-      </select>
-      <label>Username</label>
-      <input id="tgt-sasl-username" />
-      <label>Password</label>
-      <input id="tgt-sasl-password" type="password" />
+    <div id="startAllConfirm" class="job-start-confirm list-only" role="group" aria-label="전체 시작 확인" hidden>
+      <div id="startAllConfirmText"></div>
+      <button id="startAllOkBtn" class="btn-primary" type="button">전체 시작</button>
+      <button id="startAllCancelBtn" class="btn-plain" type="button">취소</button>
     </div>
+
+    <form id="addForm" class="list-only">
+      <div class="add-bar">
+        <label class="sr-only" for="addInput">새 전달 작업 토픽</label>
+        <input id="addInput" placeholder="보내는 토픽 > 받는 토픽" autocomplete="off" />
+        <label class="add-group-label" for="addGroup">그룹 ID <input id="addGroup" autocomplete="off" /></label>
+        <button id="addBtn" class="btn-primary" type="submit">추가</button>
+      </div>
+      <p id="addGroupHint" class="add-hint" hidden>운영에서 이미 쓰는 그룹 ID는 넣지 마세요. 그 프로그램이 받을 메시지를 빼앗습니다.</p>
+      <p id="addMsg" class="form-msg" role="alert"></p>
+    </form>
+
+    <div class="back-row detail-only">
+      <button id="backBtn" class="btn-plain" type="button">← 목록</button>
+    </div>
+
+    <ul id="jobsList"></ul>
+    <p id="jobsEmpty" class="empty-note" hidden>등록된 작업이 없습니다. 위 입력칸에 토픽을 적어 추가하세요.</p>
+
+    <section id="jobDetail" class="detail-only" aria-label="작업 상세" hidden>
+      <p id="idleNote" hidden>멈춰 있습니다. "시작"을 누르면 여기에 현황이 나옵니다.</p>
+
+      <div id="liveArea">
+        <div class="metrics-bar">
+          <div class="metric-item">
+            <div class="metric-label">초당 전달</div>
+            <div class="metric-val-row">
+              <span id="m-rate" class="metric-val">0</span>
+              <span class="metric-unit">건/초</span>
+            </div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label">누적 전달</div>
+            <div class="metric-val-row">
+              <span id="m-total" class="metric-val">0</span>
+            </div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label">밀림</div>
+            <div class="metric-val-row">
+              <span id="m-lag" class="metric-val">0</span>
+            </div>
+            <div id="m-lag-note" class="metric-note"></div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label">오류</div>
+            <div class="metric-val-row">
+              <span id="m-errors" class="metric-val">0</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-grid">
+          <div>
+            <h2 class="chart-head">전달 속도 (건/초)</h2>
+            <div id="chart-rate" class="chart-box" tabindex="0" role="img" aria-label="전달 속도 (건/초) 그래프"></div>
+          </div>
+          <div>
+            <h2 class="chart-head">밀림 (건)</h2>
+            <div id="chart-lag" class="chart-box" tabindex="0" role="img" aria-label="밀림 (건) 그래프"></div>
+          </div>
+        </div>
+
+        <details id="infoDetails">
+          <summary>자세히</summary>
+          <div class="details-body">
+            <div class="conn-grid">
+              <div class="conn-item">
+                <span class="conn-label">A</span>
+                <span id="conn-source" class="conn conn-disconnected">연결 안 됨</span>
+              </div>
+              <div class="conn-item">
+                <span class="conn-label">B</span>
+                <span id="conn-target" class="conn conn-disconnected">연결 안 됨</span>
+              </div>
+              <div class="conn-item">
+                <span class="conn-label">마지막 전달</span>
+                <span id="m-last-forwarded" class="conn-meta">-</span>
+              </div>
+              <div class="conn-item">
+                <span class="conn-label">마지막 오류</span>
+                <span id="m-last-error" class="conn-meta">-</span>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>파티션</th><th>전달 위치</th><th>끝 위치</th><th>밀림</th><th>전달 시각</th></tr>
+                </thead>
+                <tbody id="partitionBody"></tbody>
+              </table>
+            </div>
+            <p id="partitionEmpty" class="empty-note">파티션 정보가 없습니다.</p>
+
+            <details>
+              <summary>그래프 값 표</summary>
+              <div class="details-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>시각</th><th>건/초</th><th>오류</th><th>밀림</th></tr>
+                    </thead>
+                    <tbody id="historyBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+          </div>
+        </details>
+      </div>
+
+      <details id="logsDetails">
+        <summary>최근 메시지와 로그</summary>
+        <div class="details-body">
+          <div class="table-wrap">
+            <table id="msgTable">
+              <thead>
+                <tr><th>시각</th><th>상태</th><th>파티션/오프셋</th><th>Key</th><th>Value</th></tr>
+              </thead>
+              <tbody id="msgTableBody"></tbody>
+            </table>
+          </div>
+          <p id="msgEmpty" class="empty-note" hidden>최근 메시지가 없습니다.</p>
+          <div id="logBox"></div>
+        </div>
+      </details>
+    </section>
   </div>
 
-  <div class="actions">
-    <button id="saveBtn">설정 저장</button>
-    <button id="startBtn">시작</button>
-    <button id="stopBtn">중지</button>
-    <span id="statusBadge" class="st-stopped">stopped</span>
-  </div>
-  <div id="msg" class="msg"></div>
-
-  <div class="stats" id="stats"></div>
-
-  <h2 style="font-size:15px; margin-top:20px;">최근 메시지</h2>
-  <table id="msgTable">
-    <thead>
-      <tr><th>시각</th><th>상태</th><th>파티션/오프셋</th><th>Key</th><th>Value</th></tr>
-    </thead>
-    <tbody id="msgTableBody"></tbody>
-  </table>
-
-  <div id="logBox"></div>
-
+  <script src="dashboard.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

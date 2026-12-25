@@ -1,54 +1,6 @@
 const crypto = require('crypto');
 const express = require('express');
-const fs = require('fs');
-
-const MAX_LOGS = 300;
-
-function normalizeCluster(raw) {
-  return {
-    brokers: String(raw.brokers || '')
-      .split(',')
-      .map((b) => b.trim())
-      .filter(Boolean),
-    clientId: raw.clientId || 'kafka-bridge',
-    topic: raw.topic || '',
-    groupId: raw.groupId || undefined,
-    startFrom: ['resume', 'latest', 'earliest'].includes(raw.startFrom) ? raw.startFrom : 'resume',
-    ssl: !!raw.ssl,
-    preserveTimestamp: !!raw.preserveTimestamp,
-    preservePartition: !!raw.preservePartition,
-    sasl: {
-      mechanism: raw.sasl && raw.sasl.mechanism ? raw.sasl.mechanism : 'none',
-      username: (raw.sasl && raw.sasl.username) || '',
-      password: (raw.sasl && raw.sasl.password) || '',
-    },
-  };
-}
-
-// Never send stored passwords back to the browser.
-function maskCluster(cluster) {
-  if (!cluster || !cluster.sasl) return cluster;
-  const { password, ...sasl } = cluster.sasl;
-  return { ...cluster, sasl: { ...sasl, password: '', hasPassword: !!password } };
-}
-
-function maskConfig(config) {
-  return { source: maskCluster(config.source), target: maskCluster(config.target) };
-}
-
-// An empty password field means "keep the saved one" as long as SASL stays enabled.
-function keepSavedPassword(next, prev) {
-  if (
-    prev &&
-    prev.sasl &&
-    prev.sasl.password &&
-    !next.sasl.password &&
-    next.sasl.mechanism !== 'none'
-  ) {
-    next.sasl.password = prev.sasl.password;
-  }
-  return next;
-}
+const { maskCluster } = require('./jobStore');
 
 function safeEqual(a, b) {
   const bufA = Buffer.from(String(a));
@@ -72,14 +24,11 @@ function basicAuth({ username, password }) {
   };
 }
 
-function createApp({ bridge, configPath, staticDir, auth }) {
-  const app = express();
-  const logs = [];
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-  bridge.on('log', (line) => {
-    logs.push(line);
-    if (logs.length > MAX_LOGS) logs.shift();
-  });
+function createApp({ manager, staticDir, auth }) {
+  const app = express();
+  const { store } = manager;
 
   if (auth && auth.username && auth.password) {
     app.use(basicAuth(auth));
@@ -89,81 +38,74 @@ function createApp({ bridge, configPath, staticDir, auth }) {
     app.use(express.static(staticDir));
   }
 
-  function loadConfig() {
-    if (!fs.existsSync(configPath)) return null;
-    try {
-      return JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-    } catch {
-      return null;
-    }
-  }
-
-  function saveConfig(config) {
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
-    try {
-      fs.chmodSync(configPath, 0o600);
-    } catch {
-      // Not supported on every platform (e.g. some Windows filesystems); best effort only.
-    }
-  }
-
-  app.get('/api/config', (req, res) => {
-    const config = loadConfig();
-    res.json(config ? maskConfig(config) : { source: {}, target: {} });
-  });
-
-  app.post('/api/config', (req, res) => {
-    const { source, target } = req.body;
-    if (!source || !target) {
-      return res.status(400).json({ error: 'source and target are required' });
-    }
-    const prev = loadConfig() || {};
-    const config = {
-      source: keepSavedPassword(normalizeCluster(source), prev.source),
-      target: keepSavedPassword(normalizeCluster(target), prev.target),
+  function getMaskedClusters() {
+    const clusters = store.getClusters();
+    return {
+      source: maskCluster(clusters.source),
+      target: maskCluster(clusters.target),
     };
-    if (config.source.brokers.length === 0 || !config.source.topic) {
-      return res.status(400).json({ error: 'Source brokers and topic are required' });
+  }
+
+  app.get('/api/clusters', wrap((req, res) => {
+    res.json(getMaskedClusters());
+  }));
+
+  app.put('/api/clusters', wrap(async (req, res) => {
+    await manager.saveClusters(req.body || {});
+    res.json(getMaskedClusters());
+  }));
+
+  app.get('/api/jobs', wrap((req, res) => {
+    res.json({ jobs: manager.listJobs() });
+  }));
+
+  app.post('/api/jobs', wrap(async (req, res) => {
+    const job = await manager.createJob(req.body || {});
+    res.status(201).json({ job });
+  }));
+
+  app.put('/api/jobs/:id', wrap(async (req, res) => {
+    const job = await manager.updateJob(req.params.id, req.body || {});
+    res.json({ job });
+  }));
+
+  app.delete('/api/jobs/:id', wrap(async (req, res) => {
+    await manager.deleteJob(req.params.id);
+    res.json({ ok: true });
+  }));
+
+  app.post('/api/jobs/:id/start', wrap(async (req, res) => {
+    const status = await manager.start(req.params.id);
+    res.json({ ok: true, status });
+  }));
+
+  app.post('/api/jobs/:id/stop', wrap(async (req, res) => {
+    const status = await manager.stop(req.params.id);
+    res.json({ ok: true, status });
+  }));
+
+  app.get('/api/jobs/:id/metrics', wrap((req, res) => {
+    res.json(manager.getMetrics(req.params.id));
+  }));
+
+  app.get('/api/jobs/:id/messages', wrap((req, res) => {
+    res.json({ messages: manager.getMessages(req.params.id) });
+  }));
+
+  app.get('/api/jobs/:id/logs', wrap((req, res) => {
+    res.json({ logs: manager.getLogs(req.params.id) });
+  }));
+
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err))) {
+      return res.status(400).json({ error: '잘못된 JSON 본문입니다.' });
     }
-    if (config.target.brokers.length === 0 || !config.target.topic) {
-      return res.status(400).json({ error: 'Target brokers and topic are required' });
-    }
-    saveConfig(config);
-    res.json({ ok: true, config: maskConfig(config) });
-  });
-
-  app.post('/api/start', async (req, res) => {
-    const config = loadConfig();
-    if (!config) {
-      return res.status(400).json({ error: 'No configuration saved yet' });
-    }
-    try {
-      // The chosen start position applies only to this explicit start, never to auto-start.
-      await bridge.start(config, { startFrom: (config.source && config.source.startFrom) || 'resume' });
-      res.json({ ok: true, status: bridge.getStatus() });
-    } catch (err) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  app.post('/api/stop', async (req, res) => {
-    await bridge.stop();
-    res.json({ ok: true, status: bridge.getStatus() });
-  });
-
-  app.get('/api/status', (req, res) => {
-    res.json(bridge.getStatus());
-  });
-
-  app.get('/api/logs', (req, res) => {
-    res.json({ logs });
-  });
-
-  app.get('/api/messages', (req, res) => {
-    res.json({ messages: bridge.getRecentMessages() });
+    const status = Number.isInteger(err && err.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
+    return res.status(status).json({ error: (err && err.message) || '서버 오류가 발생했습니다.' });
   });
 
   return app;
 }
 
-module.exports = { createApp, normalizeCluster, maskConfig };
+module.exports = { createApp };

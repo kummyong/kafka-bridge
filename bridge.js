@@ -1,11 +1,20 @@
 const { Kafka, logLevel } = require('kafkajs');
 const EventEmitter = require('events');
+const BridgeMetrics = require('./metrics');
 
 const MAX_RECENT_MESSAGES = 20;
 const MAX_PREVIEW_LENGTH = 500;
 // Upper bound on messages per producer.send; offsets are resolved after each chunk.
 const MAX_SEND_BATCH = 500;
+// Enable catch-up rate limiting on resume when total backlog exceeds this many seconds at catchUpLimit.
+const CATCH_UP_BACKLOG_SECONDS = 10;
 const START_POSITIONS = ['resume', 'latest', 'earliest'];
+const MAX_COORDINATOR_RETRIES = 10;
+const COORDINATOR_RETRY_TYPES = [
+  'NOT_COORDINATOR_FOR_GROUP',
+  'GROUP_COORDINATOR_NOT_AVAILABLE',
+  'GROUP_LOAD_IN_PROGRESS',
+];
 
 function toPreview(buffer) {
   if (buffer === null || buffer === undefined) return null;
@@ -64,6 +73,13 @@ class KafkaBridge extends EventEmitter {
     this.recentMessages = [];
     this.startPromise = null;
     this.stopRequested = false;
+    this.coordinatorRetryDelayMs = 1000;
+    this.metrics = new BridgeMetrics();
+    this.now = Date.now;
+    this.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    this.catchUpLimit = 0;
+    this.catchUpTargets = new Map();
+    this.nextSendAt = 0;
   }
 
   log(message) {
@@ -88,6 +104,35 @@ class KafkaBridge extends EventEmitter {
     return this.recentMessages;
   }
 
+  getMetrics() {
+    const snapshot = this.metrics.snapshot({ running: this.status === 'running' });
+    const connections =
+      this.status === 'stopped' || this.status === 'error'
+        ? { source: 'disconnected', target: 'disconnected' }
+        : snapshot.connections;
+    return {
+      status: this.status,
+      stats: this.stats,
+      lastError: this.lastError,
+      ...snapshot,
+      connections,
+      catchUp: this.getCatchUpState(),
+    };
+  }
+
+  getCatchUpState() {
+    const hasLimit = this.catchUpLimit > 0 && this.catchUpTargets.size > 0;
+    if (!hasLimit) {
+      return { active: false, limit: 0 };
+    }
+    const stoppedOrError =
+      this.status === 'stopped' || this.status === 'stopping' || this.status === 'error';
+    return {
+      active: !stoppedOrError,
+      limit: this.catchUpLimit,
+    };
+  }
+
   /**
    * @param {object} config  { source, target }
    * @param {object} [options]
@@ -105,10 +150,18 @@ class KafkaBridge extends EventEmitter {
     this.status = 'starting';
     this.lastError = null;
     this.stats = { consumed: 0, produced: 0, errors: 0, startedAt: null };
+    this.metrics.reset();
     this.recentMessages = [];
     this.stopRequested = false;
+    this.catchUpLimit = 0;
+    this.catchUpTargets = new Map();
+    this.nextSendAt = 0;
 
-    this.startPromise = this.doStart(config, options.startFrom || 'resume');
+    const rawLimit = options.catchUpLimit;
+    const requestedLimit =
+      typeof rawLimit === 'number' && Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : 0;
+
+    this.startPromise = this.doStart(config, options.startFrom || 'resume', requestedLimit);
     try {
       await this.startPromise;
     } finally {
@@ -116,7 +169,7 @@ class KafkaBridge extends EventEmitter {
     }
   }
 
-  async doStart(config, startFrom) {
+  async doStart(config, startFrom, requestedCatchUpLimit = 0) {
     const { source, target } = config;
     const groupId = source.groupId || 'kafka-bridge-group';
 
@@ -127,25 +180,93 @@ class KafkaBridge extends EventEmitter {
       const sourceKafka = new Kafka(buildKafkaConfig(source));
       const targetKafka = new Kafka(buildKafkaConfig(target));
 
-      this.producer = targetKafka.producer();
-      await this.producer.connect();
+      const producer = targetKafka.producer();
+      this.producer = producer;
+      await producer.connect();
+      this.metrics.setConnection('target', 'connected');
       this.log(`Connected producer to target cluster (${target.brokers.join(', ')})`);
 
       if (target.preservePartition) {
         await this.checkPartitionCounts(sourceKafka, source.topic, targetKafka, target.topic);
       }
 
-      await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+      for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
+        try {
+          const catchUpOffsets = await this.prepareGroupOffsets(
+            sourceKafka,
+            groupId,
+            source.topic,
+            startFrom,
+            requestedCatchUpLimit
+          );
+          if (requestedCatchUpLimit > 0 && Array.isArray(catchUpOffsets)) {
+            const targets = new Map();
+            for (const { partition, nextOffset, high } of catchUpOffsets) {
+              if (BigInt(nextOffset) < BigInt(high)) {
+                targets.set(partition, BigInt(high));
+              }
+            }
+            if (targets.size > 0) {
+              this.catchUpLimit = requestedCatchUpLimit;
+              this.catchUpTargets = targets;
+              this.nextSendAt = 0;
+              this.log(
+                `Rate limit ${requestedCatchUpLimit} msg/s until existing messages are forwarded`
+              );
+            }
+          }
+          break;
+        } catch (err) {
+          const errType = [err && err.type, err && err.cause && err.cause.type]
+            .find((t) => COORDINATOR_RETRY_TYPES.includes(t));
+          if (!errType || attempt === MAX_COORDINATOR_RETRIES) {
+            throw err;
+          }
+          if (this.stopRequested) {
+            this.log('Start cancelled by stop request');
+            return;
+          }
+          this.log(
+            `Coordinator not ready (${errType}, attempt ${attempt}/${MAX_COORDINATOR_RETRIES}); retrying in ${this.coordinatorRetryDelayMs}ms`
+          );
+          await new Promise((resolve) => setTimeout(resolve, this.coordinatorRetryDelayMs));
+          if (this.stopRequested) {
+            this.log('Start cancelled by stop request');
+            return;
+          }
+        }
+      }
 
-      this.consumer = sourceKafka.consumer({ groupId });
-      this.consumer.on(this.consumer.events.CRASH, ({ payload }) => this.handleCrash(payload));
-      await this.consumer.connect();
-      await this.consumer.subscribe({ topic: source.topic, fromBeginning: startFrom === 'earliest' });
+      const consumer = sourceKafka.consumer({
+        groupId,
+        // Passing `retry` replaces kafkajs defaults, so preserve `retries: 5` explicitly.
+        retry: {
+          retries: 5,
+          restartOnFailure: async () => this.consumer === consumer,
+        },
+      });
+      this.consumer = consumer;
+      consumer.on(consumer.events.CRASH, ({ payload }) => {
+        if (this.consumer !== consumer) return;
+        this.handleCrash(payload);
+      });
+      consumer.on(consumer.events.GROUP_JOIN, () => {
+        if (this.consumer !== consumer) return;
+        this.metrics.setConnection('source', 'connected');
+      });
+      await consumer.connect();
+      this.metrics.setConnection('source', 'connected');
+      // Every partition already has a committed start offset above; fromBeginning: true only
+      // ensures an offset purged mid-run resets to the oldest remaining message instead of latest.
+      await consumer.subscribe({ topic: source.topic, fromBeginning: true });
       this.log(`Subscribed to source topic "${source.topic}" on (${source.brokers.join(', ')})`);
 
-      await this.consumer.run({
+      await consumer.run({
         eachBatchAutoResolve: false,
-        eachBatch: (payload) => this.forwardBatch(target, payload),
+        eachBatch: async (payload) => {
+          if (this.consumer !== consumer) return;
+          await this.forwardBatch(producer, target, payload);
+        },
       });
 
       if (this.stopRequested) {
@@ -180,48 +301,173 @@ class KafkaBridge extends EventEmitter {
   }
 
   /**
-   * Sets the group's committed offsets before the consumer joins.
-   * - latest/earliest: every partition is moved to the topic's end/start.
-   * - resume: partitions that already have a committed offset are left alone. Partitions
-   *   without one (a new group, or a partition that never received a message while the
-   *   bridge ran) are pinned to their current end. Without this, kafkajs would resolve
-   *   them to "latest" at some later restart and silently skip whatever arrived meanwhile.
+   * Sets the group's committed offsets before the consumer joins and returns the partitions
+   * to throttle while catching up as [{ partition, nextOffset, high }].
+   * - earliest: all partitions (nextOffset = low).
+   * - latest: none.
+   * - resume: in-range committed offsets are left alone. Missing ones (-1 or absent) and
+   *   offsets beyond high are moved to high; offsets below low are moved to low so remaining
+   *   messages are forwarded instead of skipped. Returns all partitions with nextOffset < high
+   *   when catchUpLimit > 0 and total backlog exceeds catchUpLimit * CATCH_UP_BACKLOG_SECONDS;
+   *   otherwise returns only expired-offset partitions.
    */
-  async prepareGroupOffsets(kafka, groupId, topic, startFrom) {
+  async prepareGroupOffsets(kafka, groupId, topic, startFrom, catchUpLimit = 0) {
     const admin = kafka.admin();
     await admin.connect();
     try {
-      let missing = null;
+      let committedByPartition = null;
       if (startFrom === 'resume') {
         const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
-        missing = committed.partitions.filter((p) => p.offset === '-1').map((p) => p.partition);
-        if (missing.length === 0) {
-          this.log(`Start position: resume from committed offsets of group "${groupId}"`);
-          return;
-        }
+        committedByPartition = new Map(committed.partitions.map((p) => [p.partition, p.offset]));
       }
 
       const offsets = await admin.fetchTopicOffsets(topic);
-      const partitions = offsets
-        .filter(({ partition }) => missing === null || missing.includes(partition))
-        .map(({ partition, high, low }) => ({ partition, offset: startFrom === 'earliest' ? low : high }));
-      await admin.setOffsets({ groupId, topic, partitions });
 
-      const summary = partitions.map((p) => `p${p.partition}=${p.offset}`).join(', ');
-      this.log(
-        startFrom === 'resume'
-          ? `Start position: resume group "${groupId}"; partitions without a committed offset pinned to latest (${summary})`
-          : `Start position: moved group "${groupId}" to ${startFrom} offsets (${summary})`
-      );
+      if (startFrom !== 'resume') {
+        const targetField = startFrom === 'earliest' ? 'low' : 'high';
+        const partitions = offsets.map((o) => ({ partition: o.partition, offset: o[targetField] }));
+        await admin.setOffsets({ groupId, topic, partitions });
+
+        const seeds = offsets.map(({ partition, high, low }) => ({
+          partition,
+          nextOffset: startFrom === 'earliest' ? low : high,
+          highWatermark: high,
+        }));
+        this.metrics.seedPartitions(seeds);
+
+        const summary = partitions.map((p) => `p${p.partition}=${p.offset}`).join(', ');
+        this.log(`Start position: moved group "${groupId}" to ${startFrom} offsets (${summary})`);
+        return startFrom === 'earliest'
+          ? offsets.map(({ partition, low, high }) => ({ partition, nextOffset: low, high }))
+          : [];
+      }
+
+      const missing = [];
+      const expired = [];
+      const beyond = [];
+      const updates = [];
+      let deletedCount = 0n;
+      let backlog = 0n;
+
+      const seeds = offsets.map((entry) => {
+        const { partition, high, low } = entry;
+        const highBig = BigInt(high);
+        const lowBig = BigInt(low);
+        const saved = committedByPartition.get(partition);
+        let nextOffset;
+        if (saved === undefined || saved === '-1') {
+          nextOffset = high;
+          missing.push({ partition, offset: high });
+          updates.push({ partition, offset: high });
+        } else {
+          const savedBig = BigInt(saved);
+          if (savedBig < lowBig) {
+            nextOffset = low;
+            expired.push(entry);
+            updates.push({ partition, offset: low });
+            deletedCount += lowBig - (savedBig > 0n ? savedBig : 0n);
+          } else if (savedBig > highBig) {
+            nextOffset = high;
+            beyond.push({ partition, offset: high });
+            updates.push({ partition, offset: high });
+          } else {
+            nextOffset = saved;
+          }
+        }
+        const nextOffsetBig = BigInt(nextOffset);
+        if (highBig > nextOffsetBig) {
+          backlog += highBig - nextOffsetBig;
+        }
+        return { partition, nextOffset, highWatermark: high };
+      });
+
+      if (updates.length > 0) {
+        await admin.setOffsets({ groupId, topic, partitions: updates });
+      }
+
+      this.metrics.seedPartitions(seeds);
+
+      if (updates.length === 0) {
+        this.log(`Start position: resume from committed offsets of group "${groupId}"`);
+      } else {
+        if (missing.length > 0) {
+          const summary = missing.map((p) => `p${p.partition}=${p.offset}`).join(', ');
+          this.log(
+            `Start position: resume group "${groupId}"; partitions without a committed offset pinned to latest (${summary})`
+          );
+        }
+        if (expired.length > 0) {
+          const summary = expired.map((p) => `p${p.partition}=${p.low}`).join(', ');
+          this.log(
+            `WARNING: ${deletedCount} message(s) after the committed offsets were already deleted from "${topic}"; continuing from the oldest remaining messages (${summary})`
+          );
+        }
+        if (beyond.length > 0) {
+          const summary = beyond.map((p) => `p${p.partition}=${p.offset}`).join(', ');
+          this.log(
+            `WARNING: committed offsets are beyond the end of "${topic}"; continuing from latest (${summary})`
+          );
+        }
+      }
+
+      const threshold =
+        catchUpLimit > 0 ? BigInt(catchUpLimit) * BigInt(CATCH_UP_BACKLOG_SECONDS) : null;
+      if (threshold !== null && backlog > threshold) {
+        return seeds
+          .filter(({ nextOffset, highWatermark }) => BigInt(nextOffset) < BigInt(highWatermark))
+          .map(({ partition, nextOffset, highWatermark }) => ({
+            partition,
+            nextOffset,
+            high: highWatermark,
+          }));
+      }
+
+      return expired.map(({ partition, low, high }) => ({ partition, nextOffset: low, high }));
     } finally {
       await admin.disconnect();
     }
   }
 
-  async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
-    for (let i = 0; i < batch.messages.length; i += MAX_SEND_BATCH) {
+  async waitForRateLimitSlot(count, limit, { heartbeat, isRunning, isStale }) {
+    let lastHeartbeatAt = this.now();
+    while (this.now() < this.nextSendAt) {
+      if (!isRunning() || isStale()) return false;
+      const now = this.now();
+      const remaining = this.nextSendAt - now;
+      if (remaining <= 0) break;
+      await this.sleep(Math.min(200, remaining));
+      if (!isRunning() || isStale()) return false;
+      const afterSleep = this.now();
+      if (afterSleep - lastHeartbeatAt >= 1000) {
+        await heartbeat();
+        lastHeartbeatAt = this.now();
+        if (!isRunning() || isStale()) return false;
+      }
+    }
+    if (!isRunning() || isStale()) return false;
+    const sendAt = this.now();
+    this.nextSendAt = Math.max(sendAt, this.nextSendAt) + (count / limit) * 1000;
+    return true;
+  }
+
+  async forwardBatch(producer, target, { batch, resolveOffset, heartbeat, isRunning, isStale }) {
+    this.metrics.setConnection('source', 'connected');
+    if (batch.messages.length > 0) {
+      this.metrics.recordBatch(batch.partition, batch.highWatermark, batch.messages[0].offset);
+    }
+    for (let i = 0; i < batch.messages.length; ) {
       if (!isRunning() || isStale()) return;
-      const chunk = batch.messages.slice(i, i + MAX_SEND_BATCH);
+      const limit = this.catchUpLimit > 0 && this.catchUpTargets.size > 0 ? this.catchUpLimit : 0;
+      const chunkSize = limit > 0 ? Math.min(MAX_SEND_BATCH, limit) : MAX_SEND_BATCH;
+      const chunk = batch.messages.slice(i, i + chunkSize);
+      if (limit > 0) {
+        const ready = await this.waitForRateLimitSlot(chunk.length, limit, {
+          heartbeat,
+          isRunning,
+          isStale,
+        });
+        if (!ready) return;
+      }
       this.stats.consumed += chunk.length;
 
       // Only the newest few are ever shown in the UI, so only build previews for those.
@@ -235,12 +481,14 @@ class KafkaBridge extends EventEmitter {
       }));
 
       try {
-        await this.producer.send({
+        await producer.send({
           topic: target.topic,
           messages: chunk.map((message) => toOutgoing(message, batch.partition, target)),
         });
       } catch (err) {
         this.stats.errors += chunk.length;
+        this.metrics.recordError(chunk.length);
+        this.metrics.setConnection('target', 'error');
         this.lastError = err.message;
         entries.forEach((entry) => {
           entry.status = 'error';
@@ -257,11 +505,26 @@ class KafkaBridge extends EventEmitter {
       }
 
       this.stats.produced += chunk.length;
+      this.metrics.recordForwarded(batch.partition, chunk.length, chunk[chunk.length - 1].offset);
+      this.metrics.setConnection('target', 'connected');
       entries.forEach((entry) => {
         entry.status = 'forwarded';
         this.recordMessage(entry);
       });
-      resolveOffset(chunk[chunk.length - 1].offset);
+      const lastOffset = chunk[chunk.length - 1].offset;
+      resolveOffset(lastOffset);
+      if (limit > 0 && this.catchUpTargets.has(batch.partition)) {
+        const targetHigh = this.catchUpTargets.get(batch.partition);
+        if (BigInt(lastOffset) + 1n >= targetHigh) {
+          this.catchUpTargets.delete(batch.partition);
+          if (this.catchUpTargets.size === 0) {
+            this.catchUpLimit = 0;
+            this.nextSendAt = 0;
+            this.log('Caught up with existing messages; rate limit removed');
+          }
+        }
+      }
+      i += chunk.length;
       await heartbeat();
     }
   }
@@ -270,6 +533,10 @@ class KafkaBridge extends EventEmitter {
     const message = error && error.message ? error.message : String(error);
     this.lastError = message;
     if (restart) {
+      // Keep target errors attributed to target rather than marking source as errored.
+      if (this.metrics.connections.target !== 'error') {
+        this.metrics.setConnection('source', 'error');
+      }
       this.log(`Consumer crashed and will restart automatically: ${message}`);
       return;
     }
@@ -279,6 +546,8 @@ class KafkaBridge extends EventEmitter {
   }
 
   async disconnectClients() {
+    this.metrics.setConnection('source', 'disconnected');
+    this.metrics.setConnection('target', 'disconnected');
     const clients = [
       ['consumer', this.consumer],
       ['producer', this.producer],
@@ -294,6 +563,8 @@ class KafkaBridge extends EventEmitter {
         this.log(`ERROR disconnecting ${name}: ${err.message}`);
       }
     }
+    // Mark lag unknown after clients drain so late sends cannot overwrite it.
+    this.metrics.markLagUnknown();
   }
 
   async stop() {

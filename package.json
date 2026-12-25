@@ -5,8 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "jest",
-    "test:coverage": "jest --coverage"
+    "test": "jest --runInBand",
+    "test:coverage": "jest --coverage --runInBand"
   },
   "dependencies": {
     "express": "^4.19.2",
@@ -20,7 +20,10 @@
     "testEnvironment": "node",
     "collectCoverageFrom": [
       "bridge.js",
-      "app.js"
+      "app.js",
+      "metrics.js",
+      "jobStore.js",
+      "jobManager.js"
     ],
     "coverageThreshold": {
       "global": {

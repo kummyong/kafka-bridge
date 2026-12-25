@@ -61,8 +61,9 @@ function createProducer() {
   return producer;
 }
 
-function createConsumer() {
+function createConsumer(options) {
   const consumer = {
+    options,
     connect: jest.fn(() => {
       if (nextConsumerConnectError) {
         const err = nextConsumerConnectError;
@@ -76,7 +77,7 @@ function createConsumer() {
     run: jest.fn().mockImplementation(async ({ eachBatch }) => {
       consumer.eachBatch = eachBatch;
     }),
-    events: { CRASH: 'consumer.crash' },
+    events: { CRASH: 'consumer.crash', GROUP_JOIN: 'consumer.group_join' },
     listeners: {},
     on: jest.fn((eventName, listener) => {
       consumer.listeners[eventName] = listener;
@@ -98,8 +99,8 @@ class Kafka {
     return createProducer();
   }
 
-  consumer() {
-    return createConsumer();
+  consumer(options) {
+    return createConsumer(options);
   }
 
   admin() {
