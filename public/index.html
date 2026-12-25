@@ -2,138 +2,448 @@
 <html lang="ko">
 <head>
 <meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Kafka Bridge</title>
 <style>
+  :root {
+    --series-rate: #257de0;
+    --series-lag: #6a4ce2;
+    --grid: #e6e6e6;
+    --text-primary: #1a1a1a;
+    --text-secondary: #666;
+    --surface: #fff;
+    --bg: #f5f6f8;
+    --border: #e2e5e9;
+  }
   * { box-sizing: border-box; }
-  body { font-family: -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; margin: 0; padding: 24px; color: #1a1a1a; }
-  h1 { font-size: 20px; margin-bottom: 4px; }
-  .sub { color: #666; margin-bottom: 20px; font-size: 13px; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  .card { background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; }
-  .card h2 { font-size: 15px; margin: 0 0 12px; }
-  label { display: block; font-size: 12px; color: #555; margin: 10px 0 4px; }
-  input, select { width: 100%; padding: 6px 8px; font-size: 13px; border: 1px solid #ccc; border-radius: 4px; }
-  .row { display: flex; gap: 10px; align-items: center; }
-  .row label { margin: 0; }
-  .checkbox-row { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
-  .checkbox-row input { width: auto; }
-  .actions { margin-top: 20px; display: flex; gap: 10px; align-items: center; }
-  button { padding: 8px 16px; font-size: 13px; border: none; border-radius: 4px; cursor: pointer; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    background: var(--bg);
+    color: var(--text-primary);
+    margin: 0;
+    padding: 20px;
+    line-height: 1.5;
+  }
+  .container { max-width: 1200px; margin: 0 auto; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .title-wrap { display: flex; flex-direction: column; gap: 2px; }
+  .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0; font-weight: 600; }
+  .sub { color: var(--text-secondary); margin: 0; font-size: 13px; }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button {
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  button:focus-visible,
+  details > summary:focus-visible,
+  .chart-box:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
   #saveBtn { background: #2563eb; color: #fff; }
   #startBtn { background: #16a34a; color: #fff; }
   #stopBtn { background: #dc2626; color: #fff; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  #statusBadge { font-size: 12px; padding: 4px 10px; border-radius: 12px; font-weight: 600; }
-  .st-stopped { background: #eee; color: #555; }
-  .st-running { background: #dcfce7; color: #166534; }
-  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; }
-  .st-error { background: #fee2e2; color: #991b1b; }
-  .stats { margin-top: 16px; font-size: 13px; color: #333; display: flex; gap: 20px; }
-  #logBox { margin-top: 20px; background: #0f172a; color: #d1d5db; font-family: monospace; font-size: 12px; padding: 12px; border-radius: 8px; height: 220px; overflow-y: auto; white-space: pre-wrap; }
-  #msgTable { width: 100%; border-collapse: collapse; margin-top: 8px; background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden; font-size: 12px; }
-  #msgTable th, #msgTable td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #eee; }
-  #msgTable th { background: #f4f5f7; font-weight: 600; color: #555; }
-  #msgTable td.key, #msgTable td.val { font-family: monospace; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  #statusBadge {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .st-stopped { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
+  .st-running { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; border-color: #fef08a; }
+  .st-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+  .msg { min-height: 20px; margin: 0 0 8px; font-size: 13px; }
+  .msg.error { color: #b91c1c; }
+  .msg.ok { color: #15803d; }
+  .notice {
+    margin: 0 0 16px;
+    padding: 10px 14px;
+    background: #fff7ed;
+    border: 1px solid #fed7aa;
+    border-radius: 8px;
+    color: #9a3412;
+    font-size: 13px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+  }
+  .card h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+  .section { margin-bottom: 16px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .kpi-label { font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
+  .kpi-value-row { display: flex; align-items: baseline; gap: 6px; }
+  .kpi-value {
+    font-size: 28px;
+    font-weight: 600;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+  }
+  .kpi-unit { font-size: 13px; color: var(--text-secondary); }
+  .kpi-note { font-size: 12px; color: var(--text-secondary); margin-top: 6px; min-height: 18px; }
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .chart-sub { font-size: 12px; color: var(--text-secondary); margin: -8px 0 12px; }
+  .chart-box {
+    position: relative;
+    height: 220px;
+    width: 100%;
+    border-radius: 6px;
+  }
+  .chart-tip {
+    position: absolute;
+    pointer-events: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    color: var(--text-primary);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    white-space: nowrap;
+    z-index: 10;
+  }
+  details {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  details > summary {
+    cursor: pointer;
+    padding: 12px 16px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    user-select: none;
+    border-radius: 8px;
+  }
+  details[open] > summary { border-bottom: 1px solid var(--border); border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+  .details-body { padding: 14px 16px; }
+  .conn-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 20px;
+  }
+  .conn-item { display: flex; flex-direction: column; gap: 4px; }
+  .conn-label { font-size: 12px; color: var(--text-secondary); }
+  .conn-meta { font-size: 13px; color: var(--text-primary); word-break: break-word; }
+  .conn {
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .conn-connected { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+  .conn-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+  .conn-disconnected { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    background: var(--surface);
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid #eee;
+    white-space: nowrap;
+  }
+  th { background: #f8f9fb; font-weight: 600; color: #555; }
+  tbody tr:last-child td { border-bottom: none; }
+  .empty-note { margin: 10px 0 0; font-size: 13px; color: var(--text-secondary); }
+  #msgTable { font-size: 12px; margin-top: 0; }
+  #msgTable th, #msgTable td { padding: 6px 10px; }
+  #msgTable td.key, #msgTable td.val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    max-width: 300px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   #msgTable td.status-forwarded { color: #16a34a; }
   #msgTable td.status-error { color: #dc2626; }
   #msgTable td.status-consumed { color: #854d0e; }
-  .hint { font-size: 11px; color: #888; margin: 2px 0 0 22px; }
-  .msg { margin-top: 10px; font-size: 13px; }
-  .msg.error { color: #dc2626; }
-  .msg.ok { color: #16a34a; }
+  #logBox {
+    margin-top: 12px;
+    background: #0f172a;
+    color: #d1d5db;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    padding: 12px;
+    border-radius: 6px;
+    height: 220px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+  .config-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .config-grid .card { padding: 14px; }
+  label { display: block; font-size: 12px; color: #555; margin: 10px 0 4px; }
+  input, select {
+    width: 100%;
+    padding: 7px 9px;
+    font-size: 13px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    background: #fff;
+    color: var(--text-primary);
+  }
+  .checkbox-row { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+  .checkbox-row input { width: auto; }
+  .checkbox-row label { margin: 0; color: var(--text-primary); }
+  .hint { font-size: 11px; color: #777; margin: 2px 0 0 22px; }
+  .config-actions { margin-top: 14px; display: flex; justify-content: flex-end; }
+  .history-details { margin-top: 12px; }
+  @media (max-width: 900px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .chart-grid { grid-template-columns: 1fr; }
+    .config-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    body { padding: 12px; }
+    .kpi-grid { grid-template-columns: 1fr; }
+    .conn-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
-  <h1>Kafka Bridge</h1>
-  <div class="sub">클러스터 A(source)에서 메시지를 수신하여 클러스터 B(target)로 전달합니다.</div>
+  <div class="container">
+    <header>
+      <div class="title-wrap">
+        <div class="title-row">
+          <h1>Kafka Bridge</h1>
+          <span id="statusBadge" class="st-stopped">멈춤</span>
+        </div>
+        <p class="sub">클러스터 A(source)에서 메시지를 수신하여 클러스터 B(target)로 전달합니다.</p>
+      </div>
+      <div class="controls">
+        <button id="startBtn" type="button">시작</button>
+        <button id="stopBtn" type="button">중지</button>
+      </div>
+    </header>
 
-  <div class="grid">
-    <div class="card">
-      <h2>Source Cluster (A)</h2>
-      <label>Brokers (콤마로 구분, 예: host1:9092,host2:9092)</label>
-      <input id="src-brokers" placeholder="localhost:9092" />
-      <label>Topic</label>
-      <input id="src-topic" placeholder="source-topic" />
-      <label>Consumer Group ID</label>
-      <input id="src-group" placeholder="kafka-bridge-group" />
-      <label for="src-start-from">시작 위치 (시작 버튼을 누를 때 적용)</label>
-      <select id="src-start-from">
-        <option value="resume">이어서 — 마지막으로 처리한 다음부터 (새 그룹이면 최신부터)</option>
-        <option value="latest">최신부터 — 시작 시점 이후 들어오는 메시지만</option>
-        <option value="earliest">처음부터 — 토픽에 남아 있는 가장 오래된 메시지부터</option>
-      </select>
-      <div class="hint" style="margin-left:0">최신부터/처음부터는 그룹의 오프셋을 옮깁니다. 서버 재시작 시 자동 시작과 장애 후 자동 복구는 항상 "이어서"로 동작합니다.</div>
-      <div class="checkbox-row">
-        <input type="checkbox" id="src-ssl" />
-        <label style="margin:0">SSL 사용</label>
-      </div>
-      <label>SASL Mechanism</label>
-      <select id="src-sasl-mechanism">
-        <option value="none">없음</option>
-        <option value="plain">PLAIN</option>
-        <option value="scram-sha-256">SCRAM-SHA-256</option>
-        <option value="scram-sha-512">SCRAM-SHA-512</option>
-      </select>
-      <label>Username</label>
-      <input id="src-sasl-username" />
-      <label>Password</label>
-      <input id="src-sasl-password" type="password" />
-    </div>
+    <div id="msg" class="msg" role="status" aria-live="polite"></div>
+    <div id="metricsNotice" class="notice" role="alert" hidden>서버에서 지표 데이터를 가져오지 못했습니다. 연결 상태를 확인하세요.</div>
 
-    <div class="card">
-      <h2>Target Cluster (B)</h2>
-      <label>Brokers (콤마로 구분)</label>
-      <input id="tgt-brokers" placeholder="localhost:9093" />
-      <label>Topic</label>
-      <input id="tgt-topic" placeholder="target-topic" />
-      <div class="checkbox-row">
-        <input type="checkbox" id="tgt-ssl" />
-        <label style="margin:0">SSL 사용</label>
+    <section class="section" aria-label="주요 지표">
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="kpi-label">초당 전달</div>
+          <div class="kpi-value-row">
+            <span id="m-rate" class="kpi-value">0</span>
+            <span class="kpi-unit">건/초</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">누적 전달</div>
+          <div class="kpi-value-row">
+            <span id="m-total" class="kpi-value">0</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">밀린 메시지</div>
+          <div class="kpi-value-row">
+            <span id="m-lag" class="kpi-value">0</span>
+          </div>
+          <div id="m-lag-note" class="kpi-note"></div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">전송 오류</div>
+          <div class="kpi-value-row">
+            <span id="m-errors" class="kpi-value">0</span>
+          </div>
+        </div>
       </div>
-      <div class="checkbox-row">
-        <input type="checkbox" id="tgt-preserve-timestamp" />
-        <label style="margin:0" for="tgt-preserve-timestamp">원본 timestamp 유지</label>
+    </section>
+
+    <section class="section" aria-label="추이 그래프">
+      <div class="chart-grid">
+        <div class="card">
+          <h2>전달 속도 (건/초)</h2>
+          <p class="chart-sub">최근 15분, 5초 간격</p>
+          <div id="chart-rate" class="chart-box" tabindex="0" role="img" aria-label="전달 속도 (건/초) 그래프"></div>
+        </div>
+        <div class="card">
+          <h2>밀린 메시지 (건)</h2>
+          <p class="chart-sub">최근 15분, 5초 간격</p>
+          <div id="chart-lag" class="chart-box" tabindex="0" role="img" aria-label="밀린 메시지 (건) 그래프"></div>
+        </div>
       </div>
-      <div class="hint">오래된 메시지를 옮기면 타겟 토픽의 보존 기간(retention)에 걸려 바로 삭제될 수 있습니다.</div>
-      <div class="checkbox-row">
-        <input type="checkbox" id="tgt-preserve-partition" />
-        <label style="margin:0" for="tgt-preserve-partition">원본 파티션 번호 유지</label>
+      <details class="history-details">
+        <summary>그래프 값을 표로 보기</summary>
+        <div class="details-body">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>시각</th><th>초당 전달</th><th>오류</th><th>밀린 메시지</th></tr>
+              </thead>
+              <tbody id="historyBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <section class="section card" aria-label="연결 상태">
+      <h2>연결 상태</h2>
+      <div class="conn-grid">
+        <div class="conn-item">
+          <span class="conn-label">보내는 쪽 A</span>
+          <span id="conn-source" class="conn conn-disconnected">연결 안 됨</span>
+        </div>
+        <div class="conn-item">
+          <span class="conn-label">받는 쪽 B</span>
+          <span id="conn-target" class="conn conn-disconnected">연결 안 됨</span>
+        </div>
+        <div class="conn-item">
+          <span class="conn-label">마지막 전달</span>
+          <span id="m-last-forwarded" class="conn-meta">-</span>
+        </div>
+        <div class="conn-item">
+          <span class="conn-label">마지막 오류</span>
+          <span id="m-last-error" class="conn-meta">-</span>
+        </div>
       </div>
-      <div class="hint">타겟 토픽의 파티션 수가 소스 이상이어야 합니다(시작 시 확인).</div>
-      <label>SASL Mechanism</label>
-      <select id="tgt-sasl-mechanism">
-        <option value="none">없음</option>
-        <option value="plain">PLAIN</option>
-        <option value="scram-sha-256">SCRAM-SHA-256</option>
-        <option value="scram-sha-512">SCRAM-SHA-512</option>
-      </select>
-      <label>Username</label>
-      <input id="tgt-sasl-username" />
-      <label>Password</label>
-      <input id="tgt-sasl-password" type="password" />
-    </div>
+    </section>
+
+    <section class="section card" aria-label="파티션 상태">
+      <h2>파티션 상태</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>파티션</th><th>마지막 전달 위치</th><th>A의 끝 위치</th><th>밀린 메시지</th><th>마지막 전달 시각</th></tr>
+          </thead>
+          <tbody id="partitionBody"></tbody>
+        </table>
+      </div>
+      <p id="partitionEmpty" class="empty-note">표시할 파티션 정보가 없습니다.</p>
+    </section>
+
+    <section class="section card" aria-label="최근 메시지 및 로그">
+      <h2>최근 메시지</h2>
+      <div class="table-wrap">
+        <table id="msgTable">
+          <thead>
+            <tr><th>시각</th><th>상태</th><th>파티션/오프셋</th><th>Key</th><th>Value</th></tr>
+          </thead>
+          <tbody id="msgTableBody"></tbody>
+        </table>
+      </div>
+      <div id="logBox"></div>
+    </section>
+
+    <section class="section">
+      <details id="configPanel">
+        <summary>연결 설정</summary>
+        <div class="details-body">
+          <div class="config-grid">
+            <div class="card">
+              <h2>Source Cluster (A)</h2>
+              <label for="src-brokers">Brokers (콤마로 구분, 예: host1:9092,host2:9092)</label>
+              <input id="src-brokers" placeholder="localhost:9092" />
+              <label for="src-topic">Topic</label>
+              <input id="src-topic" placeholder="source-topic" />
+              <label for="src-group">Consumer Group ID</label>
+              <input id="src-group" placeholder="kafka-bridge-group" />
+              <label for="src-start-from">시작 위치 (시작 버튼을 누를 때 적용)</label>
+              <select id="src-start-from">
+                <option value="resume">이어서 — 마지막으로 처리한 다음부터 (새 그룹이면 최신부터)</option>
+                <option value="latest">최신부터 — 시작 시점 이후 들어오는 메시지만</option>
+                <option value="earliest">처음부터 — 토픽에 남아 있는 가장 오래된 메시지부터</option>
+              </select>
+              <div class="hint" style="margin-left:0">최신부터/처음부터는 그룹의 오프셋을 옮깁니다. 서버 재시작 시 자동 시작과 장애 후 자동 복구는 항상 "이어서"로 동작합니다.</div>
+              <div class="checkbox-row">
+                <input type="checkbox" id="src-ssl" />
+                <label for="src-ssl">SSL 사용</label>
+              </div>
+              <label for="src-sasl-mechanism">SASL Mechanism</label>
+              <select id="src-sasl-mechanism">
+                <option value="none">없음</option>
+                <option value="plain">PLAIN</option>
+                <option value="scram-sha-256">SCRAM-SHA-256</option>
+                <option value="scram-sha-512">SCRAM-SHA-512</option>
+              </select>
+              <label for="src-sasl-username">Username</label>
+              <input id="src-sasl-username" />
+              <label for="src-sasl-password">Password</label>
+              <input id="src-sasl-password" type="password" />
+            </div>
+
+            <div class="card">
+              <h2>Target Cluster (B)</h2>
+              <label for="tgt-brokers">Brokers (콤마로 구분)</label>
+              <input id="tgt-brokers" placeholder="localhost:9093" />
+              <label for="tgt-topic">Topic</label>
+              <input id="tgt-topic" placeholder="target-topic" />
+              <div class="checkbox-row">
+                <input type="checkbox" id="tgt-ssl" />
+                <label for="tgt-ssl">SSL 사용</label>
+              </div>
+              <div class="checkbox-row">
+                <input type="checkbox" id="tgt-preserve-timestamp" />
+                <label for="tgt-preserve-timestamp">원본 timestamp 유지</label>
+              </div>
+              <div class="hint">오래된 메시지를 옮기면 타겟 토픽의 보존 기간(retention)에 걸려 바로 삭제될 수 있습니다.</div>
+              <div class="checkbox-row">
+                <input type="checkbox" id="tgt-preserve-partition" />
+                <label for="tgt-preserve-partition">원본 파티션 번호 유지</label>
+              </div>
+              <div class="hint">타겟 토픽의 파티션 수가 소스 이상이어야 합니다(시작 시 확인).</div>
+              <label for="tgt-sasl-mechanism">SASL Mechanism</label>
+              <select id="tgt-sasl-mechanism">
+                <option value="none">없음</option>
+                <option value="plain">PLAIN</option>
+                <option value="scram-sha-256">SCRAM-SHA-256</option>
+                <option value="scram-sha-512">SCRAM-SHA-512</option>
+              </select>
+              <label for="tgt-sasl-username">Username</label>
+              <input id="tgt-sasl-username" />
+              <label for="tgt-sasl-password">Password</label>
+              <input id="tgt-sasl-password" type="password" />
+            </div>
+          </div>
+          <div class="config-actions">
+            <button id="saveBtn" type="button">설정 저장</button>
+          </div>
+        </div>
+      </details>
+    </section>
   </div>
-
-  <div class="actions">
-    <button id="saveBtn">설정 저장</button>
-    <button id="startBtn">시작</button>
-    <button id="stopBtn">중지</button>
-    <span id="statusBadge" class="st-stopped">stopped</span>
-  </div>
-  <div id="msg" class="msg"></div>
-
-  <div class="stats" id="stats"></div>
-
-  <h2 style="font-size:15px; margin-top:20px;">최근 메시지</h2>
-  <table id="msgTable">
-    <thead>
-      <tr><th>시각</th><th>상태</th><th>파티션/오프셋</th><th>Key</th><th>Value</th></tr>
-    </thead>
-    <tbody id="msgTableBody"></tbody>
-  </table>
-
-  <div id="logBox"></div>
 
   <script src="app.js"></script>
+  <script src="dashboard.js"></script>
 </body>
 </html>
