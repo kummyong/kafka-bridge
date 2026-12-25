@@ -315,7 +315,7 @@
     }
     const parts = [];
     if (startVal === 'resume') {
-      parts.push("처음 시작하는 작업은 그때부터 새로 들어오는 메시지만 전달하고, 이미 쌓인 것도 보내려면 '처음부터'를 고르세요. 멈춘 사이 A에서 메시지가 지워졌으면 남은 것부터 속도를 제한해 보냅니다.");
+      parts.push("처음 시작하는 작업은 그때부터 새로 들어오는 메시지만 전달하고, 이미 쌓인 것도 보내려면 '처음부터'를 고르세요. 멈춘 사이 A에서 메시지가 지워졌으면 남은 것부터, 밀린 메시지가 많으면(초당 최대 건수의 10배 초과) 따라잡을 때까지 속도를 제한합니다. 0은 제한 없음입니다.");
     } else if (startVal === 'earliest') {
       parts.push('시작할 때마다 이미 보낸 메시지도 다시 보냅니다. 쌓인 메시지를 따라잡을 때까지만 속도를 제한합니다. 0은 제한 없음입니다.');
     } else if (startVal === 'latest') {
@@ -637,7 +637,7 @@
     });
 
     optStart.addEventListener('change', () => {
-      entry.limitLabel.hidden = entry.optStart.value !== 'earliest';
+      updateLimitLabelVisibility(entry, entry.optStart.value);
       handleQuickOptionChange(entry, 'startFrom', entry.optStart.value).catch(() => {});
     });
 
@@ -698,6 +698,10 @@
     });
 
     return entry;
+  }
+
+  function updateLimitLabelVisibility(entry, startFrom) {
+    entry.limitLabel.hidden = startFrom === 'latest';
   }
 
   function getJobCatchUpLimit(job) {
@@ -845,7 +849,7 @@
       }
     }
 
-    entry.limitLabel.hidden = entry.optStart.value !== 'earliest';
+    updateLimitLabelVisibility(entry, entry.optStart.value);
 
     const canStartConfirm = (effectiveStatus === 'stopped' || effectiveStatus === 'error') && startFrom === 'earliest';
     if (!canStartConfirm) {
@@ -911,7 +915,7 @@
     if (!isJobEditable(job)) {
       entry.optStart.value = prevStart;
       entry.optLimit.value = String(prevLimit);
-      entry.limitLabel.hidden = prevStart !== 'earliest';
+      updateLimitLabelVisibility(entry, prevStart);
       entry.optTimestamp.checked = prevTs;
       entry.optPartition.checked = prevPart;
       updateEntryHint(entry, job);
@@ -950,7 +954,7 @@
         const curStart = cur.startFrom || 'resume';
         entry.optStart.value = curStart;
         entry.optLimit.value = String(getJobCatchUpLimit(cur));
-        entry.limitLabel.hidden = curStart !== 'earliest';
+        updateLimitLabelVisibility(entry, curStart);
         entry.optTimestamp.checked = Boolean(cur.preserveTimestamp);
         entry.optPartition.checked = Boolean(cur.preservePartition);
         updateRowLockState(entry, cur);
@@ -1284,8 +1288,12 @@
 
     const resume = snapshot.targets.filter((t) => t.startFrom === 'resume');
     if (resume.length > 0) {
-      const desc = resume.map((t) => t.name).join(', ');
-      appendLine(`이어서 ${resume.length}개: ${desc} — 멈춘 곳부터 보냅니다. 처음 켜는 작업은 지금부터 들어오는 메시지만 보냅니다.`);
+      const desc = resume
+        .map((t) => (t.catchUpLimit === 0 ? `${t.name} (속도 제한 없음)` : t.name))
+        .join(', ');
+      const hasLimited = resume.some((t) => t.catchUpLimit !== 0);
+      const limitNote = hasLimited ? ' 밀린 메시지가 많으면 속도를 제한합니다.' : '';
+      appendLine(`이어서 ${resume.length}개: ${desc} — 멈춘 곳부터 보냅니다. 처음 켜는 작업은 지금부터 들어오는 메시지만 보냅니다.${limitNote}`);
     }
 
     const earliest = snapshot.targets.filter((t) => t.startFrom === 'earliest');

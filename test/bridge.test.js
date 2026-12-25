@@ -1108,7 +1108,7 @@ describe('KafkaBridge', () => {
 
   test('resume applies catchUpLimit to expired partitions until caught up', async () => {
     __setTopicPartitions('orders', 2);
-    __setCommittedOffsets('orders', { 0: '50', 1: '0' });
+    __setCommittedOffsets('orders', { 0: '100', 1: '0' });
     const bridge = new KafkaBridge();
     let now = 0;
     bridge.now = () => now;
@@ -1134,15 +1134,81 @@ describe('KafkaBridge', () => {
     await bridge.stop();
   });
 
-  test('resume does not enable catch-up rate limit when all committed offsets are in range', async () => {
+  test('resume does not enable catch-up rate limit when backlog is at the threshold', async () => {
     __setTopicPartitions('orders', 2);
-    __setCommittedOffsets('orders', { 0: '50', 1: '50' });
+    __setCommittedOffsets('orders', { 0: '50', 1: '51' });
     const bridge = new KafkaBridge();
     bridge.now = () => 0;
     bridge.sleep = jest.fn().mockResolvedValue(undefined);
     await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 10 });
     const admin = __adminInstances[__adminInstances.length - 1];
     expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume enables catch-up rate limit when backlog exceeds the threshold until all lagging partitions catch up', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '50' });
+    const bridge = new KafkaBridge();
+    let now = 0;
+    bridge.now = () => now;
+    bridge.sleep = jest.fn(async (ms) => {
+      now += ms;
+    });
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 10 });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+    const consumer = __consumerInstances[__consumerInstances.length - 1];
+    await deliver(consumer, 0, [msg('99', 'k', 'v')]).promise;
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
+    await deliver(consumer, 1, [msg('100', 'k', 'v')]).promise;
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume disables catch-up rate limit for large backlog when catchUpLimit is 0', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '50', 1: '50' });
+    const bridge = new KafkaBridge();
+    bridge.now = () => 0;
+    bridge.sleep = jest.fn().mockResolvedValue(undefined);
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 0 });
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume still enables catch-up rate limit for expired partitions when backlog is below the threshold', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '100', 1: '0' });
+    const bridge = new KafkaBridge();
+    let now = 0;
+    bridge.now = () => now;
+    bridge.sleep = jest.fn(async (ms) => {
+      now += ms;
+    });
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 1000 });
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 1000 });
+    const consumer = __consumerInstances[__consumerInstances.length - 1];
+    await deliver(consumer, 1, [msg('100', 'k', 'v')]).promise;
+    expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
+    await bridge.stop();
+  });
+
+  test('resume only targets lagging partitions when backlog exceeds the threshold', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '100', 1: '1' });
+    const bridge = new KafkaBridge();
+    let now = 0;
+    bridge.now = () => now;
+    bridge.sleep = jest.fn(async (ms) => {
+      now += ms;
+    });
+    await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 5 });
+    expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 5 });
+    const consumer = __consumerInstances[__consumerInstances.length - 1];
+    await deliver(consumer, 1, [msg('100', 'k', 'v')]).promise;
     expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
     await bridge.stop();
   });

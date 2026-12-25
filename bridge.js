@@ -6,6 +6,8 @@ const MAX_RECENT_MESSAGES = 20;
 const MAX_PREVIEW_LENGTH = 500;
 // Upper bound on messages per producer.send; offsets are resolved after each chunk.
 const MAX_SEND_BATCH = 500;
+// Enable catch-up rate limiting on resume when total backlog exceeds this many seconds at catchUpLimit.
+const CATCH_UP_BACKLOG_SECONDS = 10;
 const START_POSITIONS = ['resume', 'latest', 'earliest'];
 const MAX_COORDINATOR_RETRIES = 10;
 const COORDINATOR_RETRY_TYPES = [
@@ -190,11 +192,17 @@ class KafkaBridge extends EventEmitter {
 
       for (let attempt = 1; attempt <= MAX_COORDINATOR_RETRIES; attempt++) {
         try {
-          const catchUpOffsets = await this.prepareGroupOffsets(sourceKafka, groupId, source.topic, startFrom);
+          const catchUpOffsets = await this.prepareGroupOffsets(
+            sourceKafka,
+            groupId,
+            source.topic,
+            startFrom,
+            requestedCatchUpLimit
+          );
           if (requestedCatchUpLimit > 0 && Array.isArray(catchUpOffsets)) {
             const targets = new Map();
-            for (const { partition, low, high } of catchUpOffsets) {
-              if (BigInt(low) < BigInt(high)) {
+            for (const { partition, nextOffset, high } of catchUpOffsets) {
+              if (BigInt(nextOffset) < BigInt(high)) {
                 targets.set(partition, BigInt(high));
               }
             }
@@ -294,13 +302,16 @@ class KafkaBridge extends EventEmitter {
 
   /**
    * Sets the group's committed offsets before the consumer joins and returns the partitions
-   * to throttle while catching up (all for earliest, expired-offset ones for resume, none for latest).
-   * - latest/earliest: every partition is moved to the topic's end/start.
+   * to throttle while catching up as [{ partition, nextOffset, high }].
+   * - earliest: all partitions (nextOffset = low).
+   * - latest: none.
    * - resume: in-range committed offsets are left alone. Missing ones (-1 or absent) and
    *   offsets beyond high are moved to high; offsets below low are moved to low so remaining
-   *   messages are forwarded instead of skipped.
+   *   messages are forwarded instead of skipped. Returns all partitions with nextOffset < high
+   *   when catchUpLimit > 0 and total backlog exceeds catchUpLimit * CATCH_UP_BACKLOG_SECONDS;
+   *   otherwise returns only expired-offset partitions.
    */
-  async prepareGroupOffsets(kafka, groupId, topic, startFrom) {
+  async prepareGroupOffsets(kafka, groupId, topic, startFrom, catchUpLimit = 0) {
     const admin = kafka.admin();
     await admin.connect();
     try {
@@ -326,7 +337,9 @@ class KafkaBridge extends EventEmitter {
 
         const summary = partitions.map((p) => `p${p.partition}=${p.offset}`).join(', ');
         this.log(`Start position: moved group "${groupId}" to ${startFrom} offsets (${summary})`);
-        return startFrom === 'earliest' ? offsets : [];
+        return startFrom === 'earliest'
+          ? offsets.map(({ partition, low, high }) => ({ partition, nextOffset: low, high }))
+          : [];
       }
 
       const missing = [];
@@ -334,6 +347,7 @@ class KafkaBridge extends EventEmitter {
       const beyond = [];
       const updates = [];
       let deletedCount = 0n;
+      let backlog = 0n;
 
       const seeds = offsets.map((entry) => {
         const { partition, high, low } = entry;
@@ -359,6 +373,10 @@ class KafkaBridge extends EventEmitter {
           } else {
             nextOffset = saved;
           }
+        }
+        const nextOffsetBig = BigInt(nextOffset);
+        if (highBig > nextOffsetBig) {
+          backlog += highBig - nextOffsetBig;
         }
         return { partition, nextOffset, highWatermark: high };
       });
@@ -392,7 +410,19 @@ class KafkaBridge extends EventEmitter {
         }
       }
 
-      return expired;
+      const threshold =
+        catchUpLimit > 0 ? BigInt(catchUpLimit) * BigInt(CATCH_UP_BACKLOG_SECONDS) : null;
+      if (threshold !== null && backlog > threshold) {
+        return seeds
+          .filter(({ nextOffset, highWatermark }) => BigInt(nextOffset) < BigInt(highWatermark))
+          .map(({ partition, nextOffset, highWatermark }) => ({
+            partition,
+            nextOffset,
+            high: highWatermark,
+          }));
+      }
+
+      return expired.map(({ partition, low, high }) => ({ partition, nextOffset: low, high }));
     } finally {
       await admin.disconnect();
     }
