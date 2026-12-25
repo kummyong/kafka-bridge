@@ -92,6 +92,21 @@ class BridgeMetrics {
     }
   }
 
+  seedPartitions(list) {
+    if (!Array.isArray(list) || list.length === 0) {
+      return;
+    }
+    for (const { partition, nextOffset, highWatermark } of list) {
+      const entry = this._getPartition(partition);
+      entry.nextOffset = String(nextOffset);
+      entry.highWatermark = highWatermark == null ? null : String(highWatermark);
+    }
+    const key = bucketOf(this._now());
+    const bucket = this._getBucket(key);
+    bucket.lag = this._computeTotalLag();
+    this._prune(key);
+  }
+
   recordBatch(partition, highWatermark, nextOffset) {
     const nowMs = this._now();
     const entry = this._getPartition(partition);

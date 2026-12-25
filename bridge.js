@@ -302,21 +302,49 @@ class KafkaBridge extends EventEmitter {
     const admin = kafka.admin();
     await admin.connect();
     try {
+      let committedByPartition = null;
       let missing = null;
       if (startFrom === 'resume') {
         const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
+        committedByPartition = new Map(committed.partitions.map((p) => [p.partition, p.offset]));
         missing = committed.partitions.filter((p) => p.offset === '-1').map((p) => p.partition);
-        if (missing.length === 0) {
-          this.log(`Start position: resume from committed offsets of group "${groupId}"`);
-          return;
-        }
       }
 
       const offsets = await admin.fetchTopicOffsets(topic);
+
+      const seeds = offsets.map(({ partition, high, low }) => {
+        const highBig = BigInt(high);
+        const lowBig = BigInt(low);
+        let nextOffset;
+        if (startFrom === 'earliest') {
+          nextOffset = low;
+        } else if (startFrom === 'latest') {
+          nextOffset = high;
+        } else {
+          const saved = committedByPartition ? committedByPartition.get(partition) : undefined;
+          // With fromBeginning: false, kafkajs jumps out-of-range committed offsets to high.
+          if (saved !== undefined && saved !== '-1') {
+            const savedBig = BigInt(saved);
+            nextOffset = savedBig >= lowBig && savedBig <= highBig ? saved : high;
+          } else {
+            nextOffset = high;
+          }
+        }
+        return { partition, nextOffset, highWatermark: high };
+      });
+
+      if (startFrom === 'resume' && missing.length === 0) {
+        this.metrics.seedPartitions(seeds);
+        this.log(`Start position: resume from committed offsets of group "${groupId}"`);
+        return;
+      }
+
       const partitions = offsets
         .filter(({ partition }) => missing === null || missing.includes(partition))
         .map(({ partition, high, low }) => ({ partition, offset: startFrom === 'earliest' ? low : high }));
       await admin.setOffsets({ groupId, topic, partitions });
+
+      this.metrics.seedPartitions(seeds);
 
       const summary = partitions.map((p) => `p${p.partition}=${p.offset}`).join(', ');
       this.log(

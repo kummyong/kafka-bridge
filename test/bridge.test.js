@@ -114,7 +114,7 @@ describe('KafkaBridge', () => {
 
     const [admin] = __adminInstances;
     expect(admin.setOffsets).not.toHaveBeenCalled();
-    expect(admin.fetchTopicOffsets).not.toHaveBeenCalled();
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
     expect(admin.disconnect).toHaveBeenCalledTimes(1);
     expect(logs.some((l) => l.includes('resume from committed offsets of group "g1"'))).toBe(true);
   });
@@ -1003,6 +1003,100 @@ describe('KafkaBridge', () => {
     target: { brokers: ['dst:9092'], topic: 'orders-out' },
   };
 
+  test('getMetrics seeds initial lag for earliest start', async () => {
+    __setTopicPartitions('orders', 2);
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig, { startFrom: 'earliest' });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
+    const m = bridge.getMetrics();
+    expect(m.lag).toBe(200);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 100, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 100, lastForwardedAt: null },
+    ]);
+    await bridge.stop();
+  });
+
+  test('getMetrics seeds initial lag for latest start', async () => {
+    __setTopicPartitions('orders', 2);
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig, { startFrom: 'latest' });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
+    const m = bridge.getMetrics();
+    expect(m.lag).toBe(0);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 0, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 0, lastForwardedAt: null },
+    ]);
+    await bridge.stop();
+  });
+
+  test('getMetrics seeds initial lag for resume with partial committed offsets', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '60' });
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig, { startFrom: 'resume' });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
+    const m = bridge.getMetrics();
+    expect(m.lag).toBe(40);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 40, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 0, lastForwardedAt: null },
+    ]);
+    await bridge.stop();
+  });
+
+  test('getMetrics seeds initial lag for resume with all committed offsets without setOffsets', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '60', 1: '81' });
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig, { startFrom: 'resume' });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
+    expect(admin.setOffsets).not.toHaveBeenCalled();
+    const m = bridge.getMetrics();
+    expect(m.lag).toBe(60);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 40, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 20, lastForwardedAt: null },
+    ]);
+    await bridge.stop();
+  });
+
+  test('getMetrics resets out-of-range committed offsets to high when seeding resume lag', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '500', 1: '0' });
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig, { startFrom: 'resume' });
+    const admin = __adminInstances[__adminInstances.length - 1];
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
+    expect(admin.setOffsets).not.toHaveBeenCalled();
+    const m = bridge.getMetrics();
+    expect(m.lag).toBe(0);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 0, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 0, lastForwardedAt: null },
+    ]);
+    await bridge.stop();
+  });
+
+  test('getMetrics keeps committed offset equal to low when seeding resume lag', async () => {
+    __setTopicPartitions('orders', 2);
+    __setCommittedOffsets('orders', { 0: '0', 1: '1' });
+    const bridge = new KafkaBridge();
+    await bridge.start(metricsConfig, { startFrom: 'resume' });
+    const m = bridge.getMetrics();
+    expect(m.lag).toBe(200);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 100, lastForwardedAt: null },
+      { partition: 1, lastOffset: null, highWatermark: '101', lag: 100, lastForwardedAt: null },
+    ]);
+    await bridge.stop();
+  });
+
   test('getMetrics reports lag and connection state after forwarding', async () => {
     const bridge = new KafkaBridge();
     await bridge.start(metricsConfig);
@@ -1053,9 +1147,11 @@ describe('KafkaBridge', () => {
     await bridge.stop();
     await bridge.start(metricsConfig);
     const m = bridge.getMetrics();
-    expect(m.partitions).toEqual([]);
+    expect(m.partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 0, lastForwardedAt: null },
+    ]);
     expect(m.lastForwardedAt).toBeNull();
-    expect(m.lag).toBeNull();
+    expect(m.lag).toBe(0);
     await bridge.stop();
   });
 
@@ -1080,7 +1176,9 @@ describe('KafkaBridge', () => {
     const bridge = new KafkaBridge();
     await bridge.start(metricsConfig);
     await expect(deliver(bridge.consumer, 0, []).promise).resolves.toBeUndefined();
-    expect(bridge.getMetrics().partitions).toEqual([]);
+    expect(bridge.getMetrics().partitions).toEqual([
+      { partition: 0, lastOffset: null, highWatermark: '100', lag: 0, lastForwardedAt: null },
+    ]);
     await bridge.stop();
   });
 

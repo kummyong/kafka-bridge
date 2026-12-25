@@ -20,6 +20,58 @@ test('empty state and default now', () => {
   expect(snap.history.points[0].lag).toBe(null);
 });
 
+test('seedPartitions initializes total and per-partition lag and keeps untouched partitions', () => {
+  let t = 0;
+  const metrics = new BridgeMetrics({ now: () => t });
+  metrics.seedPartitions([
+    { partition: 1, nextOffset: '50', highWatermark: '101' },
+    { partition: 0, nextOffset: '20', highWatermark: '100' },
+  ]);
+
+  const seeded = metrics.snapshot({ running: true });
+  expect(seeded.lag).toBe(131);
+  expect(seeded.lastForwardedAt).toBe(null);
+  expect(seeded.partitions).toStrictEqual([
+    {
+      partition: 0,
+      lastOffset: null,
+      highWatermark: '100',
+      lag: 80,
+      lastForwardedAt: null,
+    },
+    {
+      partition: 1,
+      lastOffset: null,
+      highWatermark: '101',
+      lag: 51,
+      lastForwardedAt: null,
+    },
+  ]);
+  expect(seeded.history.points[0].lag).toBe(131);
+
+  t = 1000;
+  metrics.recordBatch(0, '105', '25');
+  metrics.recordForwarded(0, 1, '25');
+
+  const after = metrics.snapshot({ running: true });
+  expect(after.lag).toBe(130);
+  expect(after.partitions[0].lag).toBe(79);
+  expect(after.partitions[0].lastOffset).toBe('25');
+  expect(after.partitions[0].highWatermark).toBe('105');
+  expect(after.partitions[1].lag).toBe(51);
+  expect(after.partitions[1].lastOffset).toBe(null);
+  expect(after.partitions[1].lastForwardedAt).toBe(null);
+});
+
+test('seedPartitions ignores empty list', () => {
+  const metrics = new BridgeMetrics({ now: () => 0 });
+  metrics.seedPartitions([]);
+  const snap = metrics.snapshot({ running: true });
+  expect(snap.lag).toBe(null);
+  expect(snap.partitions).toStrictEqual([]);
+  expect(snap.history.points[0].lag).toBe(null);
+});
+
 test('lag across multiple partitions, sorting, and clamping', () => {
   let t = 0;
   const metrics = new BridgeMetrics({ now: () => t });
