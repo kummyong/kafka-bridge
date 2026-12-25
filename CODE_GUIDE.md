@@ -64,17 +64,17 @@ bridge.on('log', (line) => { /* line이 생길 때마다 실행됨 */ });
 bridge.emit('log', '뭔가 로그');
 ```
 
-`KafkaBridge`는 로그가 생길 때마다 `'log'`라는 이벤트를 쏘고(`emit`), 이걸 듣고 있는 쪽(`app.js`)이 받아서 로그 배열에 쌓는다. 라디오 방송(emit)과 청취자(on) 관계라고 보면 된다.
+`KafkaBridge`는 로그가 생길 때마다 `'log'`라는 이벤트를 쏘고(`emit`), 이걸 듣고 있는 쪽(`jobManager.js`)이 받아서 작업별 로그 배열에 쌓는다. 라디오 방송(emit)과 청취자(on) 관계라고 보면 된다.
 
 ### Express — 웹서버 프레임워크
 
 ```js
-app.get('/api/status', (req, res) => {
-  res.json(bridge.getStatus());
+app.get('/api/jobs', (req, res) => {
+  res.json({ jobs });
 });
 ```
 
-`GET /api/status` 요청이 오면 이 함수가 실행되고, `res.json(...)`으로 JSON 응답을 돌려준다. `req`는 들어온 요청, `res`는 나갈 응답.
+`GET /api/jobs` 요청이 오면 이 함수가 실행되고, `res.json(...)`으로 JSON 응답을 돌려준다. `req`는 들어온 요청, `res`는 나갈 응답.
 
 ---
 
@@ -84,15 +84,22 @@ app.get('/api/status', (req, res) => {
 kafka-bridge/
 ├── server.js          # 진입점: 실제 서버를 켜는 파일 (npm start가 실행하는 파일)
 ├── app.js             # Express 앱 조립 (API 라우트 전부 여기 있음)
-├── bridge.js           # 핵심 로직: A 클러스터 소비 → B 클러스터 전송
-├── public/             # 브라우저에서 보는 웹 화면
+├── jobManager.js      # 작업별 KafkaBridge, 시작/중지/현황/로그(300줄) 관리
+├── jobStore.js        # config.json(버전 2) 읽기, 검사, 저장, 비밀번호 마스킹
+├── bridge.js          # 핵심 로직: A 클러스터 소비 → B 클러스터 전송
+├── metrics.js         # 초당 전달과 15분 기록 계산
+├── public/            # 브라우저에서 보는 웹 화면
 │   ├── index.html
-│   └── app.js           # 웹 화면의 자바스크립트 (버튼 클릭, API 호출 등)
-├── config.json          # 저장된 설정 (git에는 안 올라감, 로컬에만 생김)
+│   ├── dashboard.js   # 고른 작업의 현황 카드와 그래프 (3초마다 metrics 조회)
+│   └── app.js         # 작업 목록, 탭, 설정, 로그 (3초마다 GET /api/jobs)
+├── config.json        # 저장된 설정 (git에는 안 올라감, 로컬에만 생김)
 ├── __mocks__/kafkajs.js  # 테스트용 카프카 가짜(mock) 구현
 ├── test/
-│   ├── bridge.test.js    # bridge.js 테스트
-│   └── app.test.js       # app.js(API) 테스트
+│   ├── bridge.test.js     # bridge.js 테스트
+│   ├── jobStore.test.js   # jobStore.js 테스트
+│   ├── jobManager.test.js # jobManager.js 테스트
+│   ├── metrics.test.js    # metrics.js 테스트
+│   └── app.test.js        # app.js(API) 테스트
 └── continuous-producer.js # 부하 테스트용 스크립트 (테스트 대상 코드 아님)
 ```
 
@@ -126,7 +133,7 @@ class KafkaBridge extends EventEmitter {
 4. **시작 위치를 준비한다** (`prepareGroupOffsets`). 컨슈머가 그룹에 들어가기 전에 kafkajs의 admin API로 그룹의 커밋 오프셋을 정리한다.
    - `latest`/`earliest`: 모든 파티션을 토픽의 끝/처음으로 옮긴다.
    - `resume`: 이미 커밋된 파티션은 그대로 둔다. 커밋 기록이 없는 파티션만 지금의 끝 위치로 커밋해 둔다. 이렇게 하지 않으면 kafkajs는 기록 없는 파티션을 나중에 재시작할 때 "그때의 최신"으로 처리해서, 멈춰 있던 동안 그 파티션에 쌓인 메시지를 건너뛴다.
-   - 시작 위치는 `bridge.start(config, { startFrom })`의 두 번째 인자로 받는다. `app.js`의 `/api/start`(시작 버튼)만 화면에서 고른 값을 넘기고, `server.js`의 자동 시작은 아무것도 넘기지 않아 항상 `resume`이다.
+   - 시작 위치는 `bridge.start(config, { startFrom })`의 두 번째 인자로 받는다. 작업의 **시작** 버튼(`POST /api/jobs/:id/start`)만 설정된 시작 위치를 넘기고, `server.js`의 자동 시작(`BRIDGE_AUTO_START=true`)은 `autoStart`가 켜진 작업만 항상 `resume`으로 시작한다.
 5. **소스(A) 쪽에 consumer(메시지 받는 역할)를 연결**하고 지정한 토픽을 구독한다.
 6. 컨슈머에 `CRASH` 이벤트 리스너를 단다(`handleCrash`). kafkajs가 컨슈머를 재시작하면 로그만 남기고, 재시작을 포기하면 상태를 `error`로 바꾸고 연결을 정리한다.
 7. `consumer.run({ eachBatch: ... })`로 "메시지 묶음이 도착할 때마다 실행할 함수"(`forwardBatch`)를 등록한다. 이게 이 프로그램의 심장부:
@@ -163,49 +170,74 @@ async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale
 
 `stop()`은 반대로 consumer와 producer의 연결을 끊는다(`disconnectClients`). 하나가 끊기다 실패해도 나머지는 계속 끊는다. `start()`가 아직 진행 중일 때 `stop()`이 호출되면, start가 끝나기를 기다렸다가 끊는다(그래서 "중지했는데 running이 되는" 문제가 없다).
 
-### 3.2 `app.js` — API 서버 조립
+### 3.2 `jobStore.js` — 설정 파일 관리
 
-`createApp({ bridge, configPath, staticDir })` 함수 하나가 전부다. 인자로 브릿지 인스턴스와 설정 파일 경로를 받아서 Express 앱을 만들어 반환한다. (이렇게 인자로 받게 만든 이유는 테스트에서 진짜 카프카·진짜 파일 대신 가짜를 주입하기 위해서 — 3.5절 참고.)
+`config.json`(버전 2: `clusters`, `jobs`)을 읽고, 검사하고, 저장하는 모듈.
+
+- 여러 작업이 같은 A/B 클러스터 한 쌍(`clusters`)을 쓰고, 작업별 설정(`name`, `sourceTopic`, `targetTopic`, `groupId`, `startFrom`, `preserveTimestamp`, `preservePartition`, `autoStart`)은 `jobs`에 담긴다.
+- 옛 형식(v1)은 메모리에서 첫 작업(`job-1`)으로 바꿔 읽고, 처음 저장할 때 원본을 `config.v1-backup.json`으로 남긴다.
+- `maskCluster`로 비밀번호를 가린 객체(`hasPassword` 플래그만 포함)를 만들어 API가 비밀번호를 내보내지 않게 한다.
+
+### 3.3 `jobManager.js` — 여러 작업 관리
+
+작업마다 `KafkaBridge` 인스턴스를 하나씩 두고, 작업별 시작·중지·현황·로그(작업마다 300줄)를 관리한다.
+
+- 실행 중인 작업이 있을 때 그 작업의 수정·삭제나 클러스터 연결 변경 요청이 오면 `409` 오류로 막는다.
+
+### 3.4 `metrics.js` — 지표 계산
+
+초당 전달 건수와 최근 15분 기록을 계산한다.
+
+### 3.5 `app.js` — API 서버 조립
+
+`createApp({ manager, staticDir, auth })` 함수 하나가 전부다. 인자로 `manager` 등을 받아서 Express 앱을 만들어 반환한다. (이렇게 인자로 받게 만든 이유는 테스트에서 진짜 카프카·진짜 파일 대신 가짜를 주입하기 위해서 — 3.8절 참고.)
 
 라우트(=URL별 처리 함수) 목록:
 
 | 라우트 | 하는 일 |
 |---|---|
-| `GET /api/config` | 저장된 설정 파일(`config.json`)을 읽어서 반환 (비밀번호는 빼고 `hasPassword`만) |
-| `POST /api/config` | 웹 화면에서 입력한 설정을 검증 후 저장 (비밀번호 칸이 비어 있으면 기존 값 유지, 파일 권한 600) |
-| `POST /api/start` | 저장된 설정으로 `bridge.start()` 호출 |
-| `POST /api/stop` | `bridge.stop()` 호출 |
-| `GET /api/status` | 현재 상태/통계 반환 |
-| `GET /api/logs` | 최근 로그 300줄 반환 |
-| `GET /api/messages` | 최근 처리 메시지 20건 반환 |
+| `GET /api/clusters` | 저장된 A/B 클러스터 설정 조회 (비밀번호 마스킹) |
+| `PUT /api/clusters` | 클러스터 설정 저장 (비밀번호가 비면 기존 유지, 실행 중 작업이 있으면 409) |
+| `GET /api/jobs` | 작업 목록과 각 작업 상태·지표 조회 |
+| `POST /api/jobs` | 작업 추가 (`201 { job }`) |
+| `PUT /api/jobs/:id` | 작업 수정 (안 보낸 항목은 유지, 실행 중이면 409) |
+| `DELETE /api/jobs/:id` | 작업 삭제 (실행 중이면 409) |
+| `POST /api/jobs/:id/start` | 작업 시작 |
+| `POST /api/jobs/:id/stop` | 작업 중지 |
+| `GET /api/jobs/:id/metrics` | 작업 메트릭 조회 |
+| `GET /api/jobs/:id/messages` | 작업 최근 처리 메시지 조회 |
+| `GET /api/jobs/:id/logs` | 작업 최근 로그(300줄) 조회 |
 
-`app.use(express.static(staticDir))`는 `public/` 폴더 안의 `index.html`, `app.js`를 브라우저가 그냥 파일처럼 받아갈 수 있게 해주는 설정.
+`app.use(express.static(staticDir))`는 `public/` 폴더 안의 `index.html`, `dashboard.js`, `app.js`를 브라우저가 그냥 파일처럼 받아갈 수 있게 해주는 설정.
 
-### 3.3 `server.js` — 진입점
+### 3.6 `server.js` — 진입점
 
-진짜 `KafkaBridge`와 진짜 `config.json` 경로로 `app.js`의 `createApp`을 호출하고, 실제로 포트를 열어 서버를 띄운다. `npm start`가 실행하는 파일이 이것. 추가로 하는 일:
+`app.js`의 `createApp({ manager, staticDir, auth })`를 호출하고, 실제로 포트를 열어 서버를 띄운다. `npm start`가 실행하는 파일이 이것. 추가로 하는 일:
 
 - `HOST`(기본 `127.0.0.1`)에만 바인딩하고, `BRIDGE_USERNAME`/`BRIDGE_PASSWORD`가 있으면 `createApp`에 `auth`로 넘겨 Basic 인증을 켠다.
 - 브릿지 로그를 콘솔에도 출력한다(pm2 로그에서 볼 수 있게).
-- `BRIDGE_AUTO_START=true`면 기동 직후 저장된 설정으로 브릿지를 시작한다.
-- `SIGTERM`/`SIGINT`를 받으면 `bridge.stop()`으로 연결을 정상 종료한 뒤 종료한다.
+- 서버를 켜기만 해서는 아무 작업도 시작하지 않는다. `BRIDGE_AUTO_START=true`일 때만 `autoStart`가 켜진 작업을 항상 `resume`으로 시작한다.
+- `SIGTERM`/`SIGINT`를 받으면 연결을 정상 종료한 뒤 프로세스를 끝낸다.
 
-### 3.4 `public/index.html` + `public/app.js` — 웹 화면
+### 3.7 `public/index.html` + `public/dashboard.js` + `public/app.js` — 웹 화면
 
-브라우저에서 실행되는 순수 HTML/JS. 특별한 프레임워크(React 등) 없이 `fetch()`로 서버의 `/api/*`를 호출한다.
+브라우저에서 실행되는 순수 HTML/CSS/JS. 특별한 프레임워크 없이 `fetch()`로 서버의 `/api/*`를 호출한다. `dashboard.js`가 먼저, `app.js`가 나중에 로드된다.
+
+- `public/app.js`: 작업 목록, 탭(현황/설정/메시지와 로그), **클러스터 연결**과 작업 **설정**, 로그를 맡고 3초마다 `GET /api/jobs`를 호출한다.
+- `public/dashboard.js`: `window.JobDashboard = { setJob(idOrNull) }`를 제공하고, 고른 작업의 현황 카드와 그래프를 맡아 3초마다 `/api/jobs/:id/metrics`를 호출한다.
 
 ```js
-async function refreshStatus() {
-  const res = await fetch('/api/status');
+async function refreshJobs() {
+  const res = await fetch('/api/jobs');
   const data = await res.json();
-  // 받아온 데이터로 화면의 상태 배지, 통계 텍스트를 갱신
+  // 받아온 목록으로 각 작업의 상태 배지, 건/초, 밀림 등을 갱신
 }
-setInterval(refreshStatus, 3000); // 3초마다 반복
+setInterval(refreshJobs, 3000); // 3초마다 반복
 ```
 
-버튼 클릭(`설정 저장`, `시작`, `중지`) → 해당 API 호출 → 결과를 화면에 반영, 이 패턴의 반복이다.
+사용자가 작업의 **시작** 버튼을 누를 때만 `POST /api/jobs/:id/start`를 부른다. 화면을 열거나 조회·저장·작업 추가만 해서는 절대 시작하지 않는다.
 
-### 3.5 `__mocks__/kafkajs.js` + `test/*.test.js` — 테스트
+### 3.8 `__mocks__/kafkajs.js` + `test/*.test.js` — 테스트
 
 진짜 카프카 서버 없이 코드를 검증하기 위해 `kafkajs` 라이브러리를 가짜로 대체한다.
 
@@ -219,14 +251,14 @@ jest.mock('kafkajs'); // 이 줄이 있으면, 테스트 안에서 require('kafk
 - `consumer.eachBatch(...)`를 테스트 코드가 직접 호출해서 "메시지 묶음이 도착한 상황"을 흉내내고
 - `producer.send`가 호출됐는지, 어떤 인자로 호출됐는지 확인한다
 
-`test/app.test.js`는 `supertest`라는 라이브러리로 실제 포트를 열지 않고도 `GET /api/status` 같은 HTTP 요청을 코드로 직접 날려서 응답을 검증한다.
+`test/app.test.js`는 `supertest`라는 라이브러리로 실제 포트를 열지 않고도 `GET /api/jobs` 같은 HTTP 요청을 코드로 직접 날려서 응답을 검증한다.
 
 ```bash
 npm test              # 테스트만 실행
 npm run test:coverage # 커버리지(코드가 테스트로 얼마나 검증됐는지) 리포트까지 출력
 ```
 
-### 3.6 `continuous-producer.js` — 부하 테스트 도구
+### 3.9 `continuous-producer.js` — 부하 테스트 도구
 
 애플리케이션 코드가 아니라, 소스 클러스터(`localhost:9092`)로 초당 10건씩 랜덤 메시지를 계속 보내주는 개발용 스크립트. `node continuous-producer.js`로 직접 실행.
 
@@ -255,19 +287,26 @@ sequenceDiagram
 sequenceDiagram
     participant Browser as 브라우저 (public/app.js)
     participant Server as app.js (Express)
-    participant File as config.json
+    participant Manager as jobManager.js
+    participant Store as jobStore.js (config.json)
     participant Bridge as bridge.js
 
-    Browser->>Server: POST /api/config { source, target }
-    Server->>Server: normalizeCluster()로 값 정리/검증
-    Server->>File: 파일로 저장
+    Browser->>Server: PUT /api/clusters { source, target }
+    Server->>Manager: 실행 중 작업 없으면 검사 후 저장 요청
+    Manager->>Store: config.json(v2) 저장
     Server-->>Browser: 200 OK
 
-    Browser->>Server: POST /api/start
-    Server->>File: 저장된 설정 읽기
-    Server->>Bridge: bridge.start(config)
-    Bridge-->>Server: 연결 완료
-    Server-->>Browser: 200 OK { status: "running" }
+    Browser->>Server: PUT /api/jobs/:id (또는 POST /api/jobs)
+    Server->>Manager: 작업 설정 검사 후 저장 요청
+    Manager->>Store: config.json(v2) 저장
+    Server-->>Browser: 200/201 { job }
+
+    Note over Browser,Server: 사용자가 시작 버튼을 눌렀을 때만 실행
+    Browser->>Server: POST /api/jobs/:id/start
+    Server->>Manager: 해당 작업 시작 요청
+    Manager->>Bridge: bridge.start(config)
+    Bridge-->>Manager: 연결 완료
+    Server-->>Browser: 200 OK { ok: true, status: { status: "running", ... } }
 ```
 
 ---
@@ -281,7 +320,7 @@ sequenceDiagram
 카프카 접속 정보(특히 비밀번호)가 담기기 때문에 `.gitignore`로 제외했다. 서버를 새로 클론한 환경에서는 웹 화면에서 다시 입력하고 "설정 저장"을 눌러야 파일이 생긴다.
 
 **Q. `async function`인데 왜 `await` 없이 쓰는 곳도 있나요?**
-`app.post('/api/stop', async (req, res) => { await bridge.stop(); ... })`처럼, 함수 안에서 시간이 걸리는 작업을 기다려야 할 때만 `await`을 쓴다. 함수 자체를 `async`로 선언해야 그 안에서 `await`을 쓸 수 있다는 규칙 때문에 붙어있는 것.
+`app.post('/api/jobs/:id/stop', async (req, res) => { await ... })`처럼, 함수 안에서 시간이 걸리는 작업을 기다려야 할 때만 `await`을 쓴다. 함수 자체를 `async`로 선언해야 그 안에서 `await`을 쓸 수 있다는 규칙 때문에 붙어있는 것.
 
 **Q. 테스트에서 진짜 카프카가 필요 없나요?**
 필요 없다. `jest.mock('kafkajs')`로 가짜 라이브러리를 쓰기 때문에 카프카 서버 없이도 `npm test`가 동작한다. 다만 이건 "코드가 의도한 대로 동작하는가"만 검증하는 것이고, 실제 카프카 클러스터와 잘 붙는지는 [README.md](README.md)에 설명된 대로 직접 두 클러스터를 띄워서 확인해야 한다.

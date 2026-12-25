@@ -134,24 +134,22 @@ function makeSetup(options) {
   return { manager, store, bridges, createBridge };
 }
 
-test('creates idleBridge without starting and never starts on create/update/query', () => {
+test('lazily creates job bridge without starting on create/update/query', () => {
   const { manager, bridges } = makeSetup();
-  expect(manager.idleBridge).toBe(bridges[0]);
-  expect(manager.idleBridge.start).not.toHaveBeenCalled();
+  expect(bridges).toHaveLength(0);
 
   const job = manager.createJob({ id: 'j1', name: 'Job 1', autoStart: true });
   manager.updateJob(job.id, { name: 'Job 1 Updated' });
   expect(manager.listJobs()).toHaveLength(1);
-  expect(bridges).toHaveLength(1);
+  expect(bridges).toHaveLength(0);
 
   const b = manager.getBridge(job.id);
-  expect(bridges).toHaveLength(2);
+  expect(bridges).toHaveLength(1);
   expect(manager.getBridge(job.id)).toBe(b);
   manager.getMetrics(job.id);
   manager.getMessages(job.id);
   manager.getLogs(job.id);
 
-  expect(manager.idleBridge.start).not.toHaveBeenCalled();
   expect(b.start).not.toHaveBeenCalled();
 });
 
@@ -472,8 +470,6 @@ test('covers deleting start guard, error cleanup failure and stopAll cancel, def
     jobs: [{ id: 'j1', name: 'Real', sourceTopic: 'a', targetTopic: 'b', groupId: 'g1', startFrom: 'latest', preserveTimestamp: false, preservePartition: false, autoStart: false }],
   });
   const realManager = new JobManager({ store: defaultStore });
-  expect(realManager.idleBridge).toBeInstanceOf(KafkaBridge);
-  expect(realManager.idleBridge.status).toBe('stopped');
   const realJobBridge = realManager.getBridge('j1');
   expect(realJobBridge).toBeInstanceOf(KafkaBridge);
   expect(realJobBridge.status).toBe('stopped');

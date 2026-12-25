@@ -5,12 +5,10 @@
   const POLL_MS = 3000;
   const THREE_MIN_MS = 3 * 60 * 1000;
   const CHART_HEIGHT = 220;
-  const DISCONNECT_MSG = '서버와 연결이 끊겼습니다. 아래는 마지막으로 받은 값입니다.';
 
   const byId = (id) => document.getElementById(id);
 
   const els = {
-    notice: byId('metricsNotice'),
     rate: byId('m-rate'),
     total: byId('m-total'),
     lag: byId('m-lag'),
@@ -29,7 +27,9 @@
 
   const historyDetails = els.historyBody ? els.historyBody.closest('details') : null;
 
-  let inFlight = false;
+  let currentJobId = null;
+  let jobGeneration = 0;
+  let inFlightJobId = null;
   let lastData = null;
   let pollTimer = null;
 
@@ -137,16 +137,6 @@
     return { max: ticks[ticks.length - 1], ticks };
   }
 
-  function setNotice(visible) {
-    if (!els.notice) return;
-    if (visible) {
-      els.notice.textContent = DISCONNECT_MSG;
-      els.notice.hidden = false;
-    } else {
-      els.notice.hidden = true;
-    }
-  }
-
   function updateConnection(el, state) {
     if (!el) return;
     const map = {
@@ -157,6 +147,14 @@
     const info = map[state] || map.disconnected;
     el.className = info.cls;
     el.textContent = info.label;
+  }
+
+  function formatKafkaError(msg) {
+    const str = String(msg ?? '');
+    if (str.trim() === 'Connection error:') {
+      return 'Kafka에 연결할 수 없습니다. 브로커 주소와 실행 상태를 확인하세요.';
+    }
+    return str;
   }
 
   function updateCards(data) {
@@ -197,7 +195,7 @@
       els.lastForwarded.textContent = formatTime(data.lastForwardedAt);
     }
     if (els.lastError) {
-      els.lastError.textContent = data.lastError ? String(data.lastError) : '없음';
+      els.lastError.textContent = data.lastError ? formatKafkaError(data.lastError) : '없음';
     }
   }
 
@@ -706,6 +704,25 @@
     }
   }
 
+  function resetView() {
+    lastData = null;
+    if (els.rate) els.rate.textContent = '—';
+    if (els.total) els.total.textContent = '—';
+    if (els.lag) els.lag.textContent = '—';
+    if (els.lagNote) els.lagNote.textContent = '';
+    if (els.errors) els.errors.textContent = '—';
+    updateConnection(els.connSource, 'disconnected');
+    updateConnection(els.connTarget, 'disconnected');
+    if (els.lastForwarded) els.lastForwarded.textContent = '—';
+    if (els.lastError) els.lastError.textContent = '—';
+    if (els.partitionBody) els.partitionBody.replaceChildren();
+    if (els.partitionEmpty) els.partitionEmpty.hidden = false;
+    if (els.historyBody) els.historyBody.replaceChildren();
+    if (charts.rate) clearTooltip(charts.rate);
+    if (charts.lag) clearTooltip(charts.lag);
+    updateCharts({ series: [] });
+  }
+
   function applyMetrics(data) {
     lastData = data;
     updateCards(data);
@@ -715,22 +732,57 @@
   }
 
   async function fetchMetrics() {
-    if (inFlight) return;
-    inFlight = true;
+    const jobId = currentJobId;
+    if (!jobId) return;
+    if (inFlightJobId === jobId) return;
+    const gen = jobGeneration;
+    inFlightJobId = jobId;
     try {
-      const res = await fetch('/api/metrics', { method: 'GET', cache: 'no-store' });
+      const url = `/api/jobs/${encodeURIComponent(jobId)}/metrics`;
+      const res = await fetch(url, { method: 'GET', cache: 'no-store' });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       const data = await res.json();
-      setNotice(false);
+      if (gen !== jobGeneration || currentJobId !== jobId) return;
       applyMetrics(data);
     } catch (_err) {
-      setNotice(true);
+      // Keep last displayed metrics on fetch failure
     } finally {
-      inFlight = false;
+      if (gen === jobGeneration && inFlightJobId === jobId) {
+        inFlightJobId = null;
+      }
     }
   }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    if (!currentJobId) return;
+    fetchMetrics();
+    pollTimer = setInterval(fetchMetrics, POLL_MS);
+  }
+
+  function setJob(idOrNull) {
+    const nextId = idOrNull === null || idOrNull === undefined || idOrNull === '' ? null : String(idOrNull);
+    if (nextId === currentJobId) return;
+    currentJobId = nextId;
+    jobGeneration += 1;
+    inFlightJobId = null;
+    stopPolling();
+    resetView();
+    if (currentJobId && (charts.rate || charts.lag || (!els.chartRate && !els.chartLag))) {
+      startPolling();
+    }
+  }
+
+  window.JobDashboard = { setJob };
 
   function init() {
     if (els.chartRate) {
@@ -757,11 +809,11 @@
       });
     }
 
-    fetchMetrics();
-    pollTimer = setInterval(fetchMetrics, POLL_MS);
-    window.addEventListener('beforeunload', () => {
-      if (pollTimer) clearInterval(pollTimer);
-    });
+    if (currentJobId) {
+      resetView();
+      startPolling();
+    }
+    window.addEventListener('beforeunload', stopPolling);
   }
 
   if (document.readyState === 'loading') {

@@ -43,7 +43,6 @@ class JobManager extends EventEmitter {
     super();
     this.store = store;
     this._createBridge = createBridge;
-    this.idleBridge = this._createBridge();
     this._entries = new Map();
     this._shuttingDown = false;
   }

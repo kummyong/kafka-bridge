@@ -68,11 +68,6 @@ const validClusters = {
   target: { brokers: 'localhost:9093', clientId: 'dst', ssl: false, sasl: { mechanism: 'none', username: '', password: '' } },
 };
 
-const validLegacyPayload = {
-  source: { brokers: 'localhost:9092', topic: 'orders' },
-  target: { brokers: 'localhost:9093', topic: 'orders-mirror' },
-};
-
 describe('clusters and jobs API', () => {
   let ctx;
 
@@ -260,36 +255,30 @@ describe('clusters and jobs API', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toBeTruthy();
   });
-});
 
-describe('legacy single-job routes', () => {
-  let ctx;
-
-  beforeEach(() => {
-    ctx = setup();
-  });
-
-  afterEach(() => {
-    fs.rmSync(ctx.tmpDir, { recursive: true, force: true });
-  });
-
-  test('GET /api/config returns empty shell before save and 500 without overwriting when JSON is broken', async () => {
-    const emptyRes = await request(ctx.app).get('/api/config');
-    expect(emptyRes.status).toBe(200);
-    expect(emptyRes.body).toEqual({ source: {}, target: {} });
-
+  test('broken config.json returns 500 on GET clusters/jobs and POST jobs without overwriting file', async () => {
     fs.writeFileSync(ctx.configPath, 'not-json');
-    const badRes = await request(ctx.app).get('/api/config');
-    expect(badRes.status).toBe(500);
-    expect(badRes.body.error).toBeTruthy();
 
-    const postRes = await request(ctx.app).post('/api/config').send(validLegacyPayload);
+    const clustersRes = await request(ctx.app).get('/api/clusters');
+    expect(clustersRes.status).toBe(500);
+    expect(clustersRes.body.error).toBeTruthy();
+
+    const jobsRes = await request(ctx.app).get('/api/jobs');
+    expect(jobsRes.status).toBe(500);
+    expect(jobsRes.body.error).toBeTruthy();
+
+    const postRes = await request(ctx.app).post('/api/jobs').send({
+      name: 'Orders',
+      sourceTopic: 'orders',
+      targetTopic: 'orders-out',
+      groupId: 'g-orders',
+    });
     expect(postRes.status).toBe(500);
     expect(postRes.body.error).toBeTruthy();
     expect(fs.readFileSync(ctx.configPath, 'utf-8')).toBe('not-json');
   });
 
-  test('legacy config.json is readable without modifying file or starting bridge, and POST /api/start uses legacy groupId', async () => {
+  test('legacy config.json exposes job-1 on GET /api/jobs without modifying file or starting bridge, and start uses legacy groupId', async () => {
     const rawLegacy = JSON.stringify({
       source: {
         brokers: ['localhost:9092'],
@@ -312,150 +301,45 @@ describe('legacy single-job routes', () => {
     });
     fs.writeFileSync(ctx.configPath, rawLegacy);
 
-    const getRes = await request(ctx.app).get('/api/config');
-    expect(getRes.status).toBe(200);
-    expect(getRes.body).toEqual({
-      source: {
-        brokers: ['localhost:9092'],
-        clientId: 'legacy-src',
-        ssl: false,
-        sasl: { mechanism: 'plain', username: 'u', password: '', hasPassword: true },
-        topic: 'legacy-in',
-        groupId: 'legacy-group-1',
-        startFrom: 'earliest',
-      },
-      target: {
-        brokers: ['localhost:9093'],
-        clientId: 'legacy-dst',
-        ssl: false,
-        sasl: { mechanism: 'none', username: '', password: '', hasPassword: false },
-        topic: 'legacy-out',
-        preserveTimestamp: true,
-        preservePartition: false,
-      },
+    const jobsRes = await request(ctx.app).get('/api/jobs');
+    expect(jobsRes.status).toBe(200);
+    expect(jobsRes.body.jobs).toHaveLength(1);
+    expect(jobsRes.body.jobs[0]).toMatchObject({
+      id: 'job-1',
+      sourceTopic: 'legacy-in',
+      targetTopic: 'legacy-out',
+      groupId: 'legacy-group-1',
+      startFrom: 'earliest',
+      preserveTimestamp: true,
+      preservePartition: false,
+      status: 'stopped',
     });
     expect(fs.readFileSync(ctx.configPath, 'utf-8')).toBe(rawLegacy);
     for (const b of ctx.bridges) {
       expect(b.start).not.toHaveBeenCalled();
     }
 
-    const startRes = await request(ctx.app).post('/api/start');
+    const startRes = await request(ctx.app).post('/api/jobs/job-1/start');
     expect(startRes.status).toBe(200);
-    const jobs = ctx.manager.listJobs();
-    const bridge = ctx.manager.getBridge(jobs[0].id);
+    const bridge = ctx.manager.getBridge('job-1');
     expect(bridge.start).toHaveBeenCalledTimes(1);
     expect(bridge.start.mock.calls[0][0].source.groupId).toBe('legacy-group-1');
   });
 
-  test('GET /api/config returns empty topic defaults when clusters exist without jobs, and errors without message return default 500 text', async () => {
-    await request(ctx.app).put('/api/clusters').send(validClusters);
-    const res = await request(ctx.app).get('/api/config');
-    expect(res.status).toBe(200);
-    expect(res.body.source.topic).toBe('');
-    expect(res.body.source.groupId).toBeUndefined();
-    expect(res.body.source.startFrom).toBe('resume');
-    expect(res.body.target.topic).toBe('');
-    expect(res.body.target.preserveTimestamp).toBe(false);
-    expect(res.body.target.preservePartition).toBe(false);
+  test('POST /api/jobs/:id/start returns 400 when clusters are not configured', async () => {
+    const job = (await request(ctx.app).post('/api/jobs').send({
+      name: 'Orders',
+      sourceTopic: 'orders',
+      targetTopic: 'orders-out',
+      groupId: 'g-orders',
+    })).body.job;
 
-    const errCtx = setup();
-    try {
-      jest.spyOn(errCtx.store, 'getClusters').mockImplementation(() => {
-        throw new Error('');
-      });
-      const errRes = await request(errCtx.app).get('/api/clusters');
-      expect(errRes.status).toBe(500);
-      expect(errRes.body.error).toBe('서버 오류가 발생했습니다.');
-    } finally {
-      fs.rmSync(errCtx.tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  test('POST /api/config validates source/target, brokers, and topics', async () => {
-    const missingBoth = await request(ctx.app).post('/api/config').send({ source: {} });
-    expect(missingBoth.status).toBe(400);
-    expect(missingBoth.body.error).toBe('source and target are required');
-
-    const missingSrc = await request(ctx.app)
-      .post('/api/config')
-      .send({ source: {}, target: { brokers: 'localhost:9093', topic: 't' } });
-    expect(missingSrc.status).toBe(400);
-    expect(missingSrc.body.error).toBe('Source brokers and topic are required');
-
-    const missingDst = await request(ctx.app)
-      .post('/api/config')
-      .send({ source: { brokers: ['localhost:9092'], topic: 'orders' }, target: { brokers: [], topic: 't' } });
-    expect(missingDst.status).toBe(400);
-    expect(missingDst.body.error).toBe('Target brokers and topic are required');
-  });
-
-  test('POST /api/config saves clusters, creates or updates first job, and masks passwords', async () => {
-    const payload = {
-      source: {
-        brokers: ' localhost:9092 , localhost:9192 ',
-        topic: 'orders',
-        groupId: '',
-        startFrom: 'latest',
-        ssl: true,
-        sasl: { mechanism: 'plain', username: 'u', password: 'secret' },
-      },
-      target: {
-        brokers: 'localhost:9093',
-        topic: 'orders-mirror',
-        preserveTimestamp: true,
-        preservePartition: false,
-      },
-    };
-
-    const postRes = await request(ctx.app).post('/api/config').send(payload);
-    expect(postRes.status).toBe(200);
-    expect(postRes.body.ok).toBe(true);
-    expect(postRes.body.config.source.brokers).toEqual(['localhost:9092', 'localhost:9192']);
-    expect(postRes.body.config.source.groupId).toBe('kafka-bridge-group');
-    expect(postRes.body.config.source.sasl).toEqual({
-      mechanism: 'plain',
-      username: 'u',
-      password: '',
-      hasPassword: true,
-    });
-    expect(JSON.stringify(postRes.body)).not.toContain('secret');
-
-    const getRes = await request(ctx.app).get('/api/config');
-    expect(getRes.body.source.topic).toBe('orders');
-    expect(getRes.body.source.startFrom).toBe('latest');
-    expect(getRes.body.target.preserveTimestamp).toBe(true);
-    expect(JSON.stringify(getRes.body)).not.toContain('secret');
-
-    await request(ctx.app).post('/api/config').send({
-      source: { brokers: 'localhost:9092', topic: 'orders-2', sasl: { mechanism: 'plain', username: 'u', password: '' } },
-      target: { brokers: 'localhost:9093', topic: 'orders-mirror-2' },
-    });
-
-    const onDisk = JSON.parse(fs.readFileSync(ctx.configPath, 'utf-8'));
-    expect(onDisk.clusters.source.sasl.password).toBe('secret');
-    expect(onDisk.jobs).toHaveLength(1);
-    expect(onDisk.jobs[0].sourceTopic).toBe('orders-2');
-  });
-
-  test('POST /api/start returns 400 when no configuration exists', async () => {
-    const res = await request(ctx.app).post('/api/start');
+    const res = await request(ctx.app).post(`/api/jobs/${job.id}/start`);
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe('No configuration saved yet');
+    expect(res.body.error).toBeTruthy();
   });
 
-  test('POST /api/start and /api/stop control the first job', async () => {
-    await request(ctx.app).post('/api/config').send(validLegacyPayload);
-    const startRes = await request(ctx.app).post('/api/start');
-    expect(startRes.status).toBe(200);
-    expect(startRes.body.ok).toBe(true);
-    expect(startRes.body.status.status).toBe('running');
-
-    const stopRes = await request(ctx.app).post('/api/stop');
-    expect(stopRes.status).toBe(200);
-    expect(stopRes.body.status.status).toBe('stopped');
-  });
-
-  test('POST /api/start returns 500 when bridge start rejects', async () => {
+  test('POST /api/jobs/:id/start returns 500 with error message when bridge start rejects', async () => {
     const failCtx = setup({
       createBridge: () => {
         const b = makeFakeBridge();
@@ -466,8 +350,15 @@ describe('legacy single-job routes', () => {
       },
     });
     try {
-      await request(failCtx.app).post('/api/config').send(validLegacyPayload);
-      const res = await request(failCtx.app).post('/api/start');
+      await request(failCtx.app).put('/api/clusters').send(validClusters);
+      const job = (await request(failCtx.app).post('/api/jobs').send({
+        name: 'Orders',
+        sourceTopic: 'orders',
+        targetTopic: 'orders-out',
+        groupId: 'g-orders',
+      })).body.job;
+
+      const res = await request(failCtx.app).post(`/api/jobs/${job.id}/start`);
       expect(res.status).toBe(500);
       expect(res.body.error).toBe('conn fail');
     } finally {
@@ -475,41 +366,24 @@ describe('legacy single-job routes', () => {
     }
   });
 
-  test('legacy read endpoints fall back to idleBridge when no job exists', async () => {
-    const stopRes = await request(ctx.app).post('/api/stop');
-    expect(stopRes.status).toBe(200);
-    expect(stopRes.body.status.status).toBe('stopped');
-
-    const statusRes = await request(ctx.app).get('/api/status');
-    expect(statusRes.status).toBe(200);
-    expect(statusRes.body.status).toBe('stopped');
-
-    const metricsRes = await request(ctx.app).get('/api/metrics');
-    expect(metricsRes.status).toBe(200);
-    expect(metricsRes.body.status).toBe('stopped');
-
-    const logsRes = await request(ctx.app).get('/api/logs');
-    expect(logsRes.body).toEqual({ logs: [] });
-
-    const messagesRes = await request(ctx.app).get('/api/messages');
-    expect(messagesRes.body).toEqual({ messages: [] });
+  test('errors without message return default 500 text', async () => {
+    jest.spyOn(ctx.store, 'getClusters').mockImplementation(() => {
+      throw new Error('');
+    });
+    const errRes = await request(ctx.app).get('/api/clusters');
+    expect(errRes.status).toBe(500);
+    expect(errRes.body.error).toBe('서버 오류가 발생했습니다.');
   });
 
-  test('legacy read endpoints proxy first job when one exists', async () => {
-    await request(ctx.app).post('/api/config').send(validLegacyPayload);
-    const job = ctx.manager.listJobs()[0];
-    const bridge = ctx.manager.getBridge(job.id);
-    bridge.getRecentMessages.mockReturnValue([{ key: 'k', value: 'v', status: 'forwarded' }]);
-    bridge.emit('log', 'hello');
-
-    expect((await request(ctx.app).get('/api/status')).body.status).toBe('stopped');
-    expect((await request(ctx.app).get('/api/metrics')).body.status).toBe('stopped');
-    expect((await request(ctx.app).get('/api/messages')).body.messages).toEqual([{
-      key: 'k',
-      value: 'v',
-      status: 'forwarded',
-    }]);
-    expect((await request(ctx.app).get('/api/logs')).body.logs).toEqual(['hello']);
+  test('removed legacy single-job endpoints return 404', async () => {
+    expect((await request(ctx.app).get('/api/config')).status).toBe(404);
+    expect((await request(ctx.app).post('/api/config').send({})).status).toBe(404);
+    expect((await request(ctx.app).post('/api/start')).status).toBe(404);
+    expect((await request(ctx.app).post('/api/stop')).status).toBe(404);
+    expect((await request(ctx.app).get('/api/status')).status).toBe(404);
+    expect((await request(ctx.app).get('/api/metrics')).status).toBe(404);
+    expect((await request(ctx.app).get('/api/logs')).status).toBe(404);
+    expect((await request(ctx.app).get('/api/messages')).status).toBe(404);
   });
 
   test('serves static files from staticDir when provided', async () => {
@@ -541,7 +415,7 @@ describe('basic auth', () => {
   });
 
   test('rejects requests without credentials', async () => {
-    const res = await request(ctx.app).get('/api/status');
+    const res = await request(ctx.app).get('/api/jobs');
     expect(res.status).toBe(401);
     expect(res.headers['www-authenticate']).toMatch(/^Basic/);
   });
@@ -553,20 +427,20 @@ describe('basic auth', () => {
       'Basic ' + Buffer.from('nocolon').toString('base64'),
       'Bearer x',
     ]) {
-      const res = await request(ctx.app).get('/api/status').set('Authorization', header);
+      const res = await request(ctx.app).get('/api/jobs').set('Authorization', header);
       expect(res.status).toBe(401);
     }
   });
 
   test('accepts correct credentials', async () => {
-    const res = await request(ctx.app).get('/api/status').set('Authorization', basic('admin', 'pw'));
+    const res = await request(ctx.app).get('/api/jobs').set('Authorization', basic('admin', 'pw'));
     expect(res.status).toBe(200);
   });
 
   test('auth is disabled when no credentials are configured', async () => {
     const openCtx = setup({ auth: { username: '', password: '' } });
     try {
-      const res = await request(openCtx.app).get('/api/status');
+      const res = await request(openCtx.app).get('/api/jobs');
       expect(res.status).toBe(200);
     } finally {
       fs.rmSync(openCtx.tmpDir, { recursive: true, force: true });

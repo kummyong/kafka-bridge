@@ -24,11 +24,6 @@ function basicAuth({ username, password }) {
   };
 }
 
-function parseBrokers(brokers) {
-  const list = Array.isArray(brokers) ? brokers : String(brokers || '').split(',');
-  return list.map((b) => String(b).trim()).filter(Boolean);
-}
-
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 function createApp({ manager, staticDir, auth }) {
@@ -48,32 +43,6 @@ function createApp({ manager, staticDir, auth }) {
     return {
       source: maskCluster(clusters.source),
       target: maskCluster(clusters.target),
-    };
-  }
-
-  function getFirstJob() {
-    return store.listJobs()[0] || null;
-  }
-
-  function buildLegacyConfig() {
-    const clusters = store.getClusters();
-    if (!clusters.source || !clusters.target) {
-      return { source: {}, target: {} };
-    }
-    const job = getFirstJob();
-    return {
-      source: {
-        ...maskCluster(clusters.source),
-        topic: job ? job.sourceTopic : '',
-        groupId: job ? job.groupId : undefined,
-        startFrom: job ? job.startFrom : 'resume',
-      },
-      target: {
-        ...maskCluster(clusters.target),
-        topic: job ? job.targetTopic : '',
-        preserveTimestamp: job ? job.preserveTimestamp : false,
-        preservePartition: job ? job.preservePartition : false,
-      },
     };
   }
 
@@ -125,86 +94,6 @@ function createApp({ manager, staticDir, auth }) {
 
   app.get('/api/jobs/:id/logs', wrap((req, res) => {
     res.json({ logs: manager.getLogs(req.params.id) });
-  }));
-
-  // Legacy single-job routes for the current UI; remove with the new UI.
-  app.get('/api/config', wrap((req, res) => {
-    res.json(buildLegacyConfig());
-  }));
-
-  app.post('/api/config', wrap(async (req, res) => {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { source, target } = body;
-    if (!source || !target || typeof source !== 'object' || typeof target !== 'object' || Array.isArray(source) || Array.isArray(target)) {
-      return res.status(400).json({ error: 'source and target are required' });
-    }
-    const sourceTopic = String(source.topic || '').trim();
-    const targetTopic = String(target.topic || '').trim();
-    if (parseBrokers(source.brokers).length === 0 || !sourceTopic) {
-      return res.status(400).json({ error: 'Source brokers and topic are required' });
-    }
-    if (parseBrokers(target.brokers).length === 0 || !targetTopic) {
-      return res.status(400).json({ error: 'Target brokers and topic are required' });
-    }
-
-    await manager.saveClusters({ source, target });
-
-    const jobInput = {
-      sourceTopic,
-      targetTopic,
-      groupId: String(source.groupId || '').trim() || 'kafka-bridge-group',
-      startFrom: ['resume', 'latest', 'earliest'].includes(source.startFrom) ? source.startFrom : 'resume',
-      preserveTimestamp: Boolean(target.preserveTimestamp),
-      preservePartition: Boolean(target.preservePartition),
-    };
-    const existing = getFirstJob();
-    if (existing) {
-      await manager.updateJob(existing.id, jobInput);
-    } else {
-      await manager.createJob(jobInput);
-    }
-
-    return res.json({ ok: true, config: buildLegacyConfig() });
-  }));
-
-  app.post('/api/start', wrap(async (req, res) => {
-    const clusters = store.getClusters();
-    const job = getFirstJob();
-    if (!job || !clusters.source || !clusters.target) {
-      return res.status(400).json({ error: 'No configuration saved yet' });
-    }
-    const status = await manager.start(job.id);
-    return res.json({ ok: true, status });
-  }));
-
-  app.post('/api/stop', wrap(async (req, res) => {
-    const job = getFirstJob();
-    if (!job) {
-      return res.json({ ok: true, status: manager.idleBridge.getStatus() });
-    }
-    const status = await manager.stop(job.id);
-    return res.json({ ok: true, status });
-  }));
-
-  app.get('/api/status', wrap((req, res) => {
-    const job = getFirstJob();
-    const bridge = job ? manager.getBridge(job.id) : manager.idleBridge;
-    res.json(bridge.getStatus());
-  }));
-
-  app.get('/api/metrics', wrap((req, res) => {
-    const job = getFirstJob();
-    res.json(job ? manager.getMetrics(job.id) : manager.idleBridge.getMetrics());
-  }));
-
-  app.get('/api/logs', wrap((req, res) => {
-    const job = getFirstJob();
-    res.json({ logs: job ? manager.getLogs(job.id) : [] });
-  }));
-
-  app.get('/api/messages', wrap((req, res) => {
-    const job = getFirstJob();
-    res.json({ messages: job ? manager.getMessages(job.id) : manager.idleBridge.getRecentMessages() });
   }));
 
   app.use((err, req, res, next) => {
