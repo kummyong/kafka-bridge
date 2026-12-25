@@ -133,9 +133,16 @@ class JobManager extends EventEmitter {
           ratePerSec: 0,
           lag: null,
           connections: { source: 'disconnected', target: 'disconnected' },
+          recentRates: [],
         };
       }
       const metrics = entry.bridge.getMetrics();
+      const history = metrics.history;
+      const points = Array.isArray(history?.points) ? history.points : [];
+      const intervalSec = history && history.intervalMs > 0 ? history.intervalMs / 1000 : 5;
+      const recentRates = points.length > 1
+        ? points.slice(0, -1).slice(-24).map((p) => Math.round(((p.produced || 0) / intervalSec) * 100) / 100)
+        : [];
       return {
         ...job,
         status: metrics.status,
@@ -145,6 +152,7 @@ class JobManager extends EventEmitter {
         ratePerSec: metrics.ratePerSec,
         lag: metrics.lag ?? null,
         connections: { ...metrics.connections },
+        recentRates,
       };
     });
   }

@@ -223,8 +223,8 @@ async forwardBatch(target, { batch, resolveOffset, heartbeat, isRunning, isStale
 
 브라우저에서 실행되는 순수 HTML/CSS/JS. 특별한 프레임워크 없이 `fetch()`로 서버의 `/api/*`를 호출한다. `dashboard.js`가 먼저, `app.js`가 나중에 로드된다.
 
-- `public/app.js`: 작업 목록, 탭(현황/설정/메시지와 로그), **클러스터 연결**과 작업 **설정**, 로그를 맡고 3초마다 `GET /api/jobs`를 호출한다.
-- `public/dashboard.js`: `window.JobDashboard = { setJob(idOrNull) }`를 제공하고, 고른 작업의 현황 카드와 그래프를 맡아 3초마다 `/api/jobs/:id/metrics`를 호출한다.
+- `public/app.js`: 첫 화면 대시보드(맨 위 A/B 주소와 **로그인 없음/사용** SSL/SASL 입력, 합계, 한 줄 추가칸, 작업별 한 줄과 톱니바퀴 설정/삭제, 작업별 작은 속도 그래프), 상세 화면(**자세히**, **최근 메시지와 로그**, **← 목록**), 3초마다 `GET /api/jobs` 호출(`recentRates` 포함)을 맡는다.
+- `public/dashboard.js`: `window.JobDashboard = { setJob(idOrNull) }`를 제공하고, 상세 화면의 숫자와 큰 그래프만 맡아 3초마다 `/api/jobs/:id/metrics`를 호출한다.
 
 ```js
 async function refreshJobs() {

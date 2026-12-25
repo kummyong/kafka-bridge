@@ -347,16 +347,46 @@ describe('JobStore jobs CRUD and validation', () => {
     expect(() => store.createJob({ sourceTopic: 'a', targetTopic: 'b', groupId: 'g'.repeat(256) })).toThrow(expect.objectContaining({ status: 400 }));
   });
 
-  test('rejects duplicate groupId with 409 containing groupId', () => {
-    store.createJob({ sourceTopic: 'a', targetTopic: 'b', groupId: 'shared-group' });
+  test('rejects duplicate explicit groupId with 409 and suffixes auto-generated groupId on create and update', () => {
+    const first = store.createJob({ sourceTopic: 'a', targetTopic: 'b' });
+    const second = store.createJob({ sourceTopic: 'a', targetTopic: 'c' });
+    const third = store.createJob({ sourceTopic: 'a', targetTopic: 'd' });
+    expect(first.groupId).toBe('kafka-bridge-a');
+    expect(second.groupId).toBe('kafka-bridge-a-2');
+    expect(third.groupId).toBe('kafka-bridge-a-3');
+
+    const other = store.createJob({ sourceTopic: 'x', targetTopic: 'y', groupId: 'custom-grp' });
+    const cleared = store.updateJob(other.id, { sourceTopic: 'a', groupId: '' });
+    expect(cleared.groupId).toBe('kafka-bridge-a-4');
+
     let caught;
     try {
-      store.createJob({ sourceTopic: 'c', targetTopic: 'd', groupId: 'shared-group' });
+      store.createJob({ sourceTopic: 'c', targetTopic: 'd', groupId: 'kafka-bridge-a-2' });
     } catch (err) {
       caught = err;
     }
     expect(caught.status).toBe(409);
-    expect(caught.message).toContain('shared-group');
+    expect(caught.message).toContain('kafka-bridge-a-2');
+
+    expect(() => store.updateJob(third.id, { groupId: 'kafka-bridge-a' })).toThrow(
+      expect.objectContaining({ status: 409 })
+    );
+
+    const nearMaxTopic = 't'.repeat(242);
+    store.createJob({ sourceTopic: nearMaxTopic, targetTopic: 'out1' });
+    expect(() => store.createJob({ sourceTopic: nearMaxTopic, targetTopic: 'out2' })).toThrow(
+      expect.objectContaining({ status: 400 })
+    );
+  });
+
+  test('자동 이름은 100자를 넘겨도 그대로 저장되고 직접 쓴 이름은 100자를 넘으면 400이다', () => {
+    const src = 'a'.repeat(120);
+    const dst = 'b'.repeat(120);
+    const created = store.createJob({ sourceTopic: src, targetTopic: dst });
+    expect(created.name).toBe(`${src} → ${dst}`);
+    expect(() => store.createJob({ name: 'n'.repeat(101), sourceTopic: 'in1', targetTopic: 'out1' })).toThrow(
+      expect.objectContaining({ status: 400 })
+    );
   });
 
   test('updates job preserving id and omitted fields, allows keeping own groupId', () => {

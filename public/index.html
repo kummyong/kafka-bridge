@@ -12,96 +12,10 @@
     --text-primary: #1a1a1a;
     --text-secondary: #666;
     --surface: #fff;
-    --bg: #f5f6f8;
     --border: #e2e5e9;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  fieldset {
-    border: 0;
-    margin: 0;
-    padding: 0;
-    min-width: 0;
-  }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
-    background: var(--bg);
-    color: var(--text-primary);
-    margin: 0;
-    padding: 20px;
-    line-height: 1.5;
-  }
-  .container { max-width: 1200px; margin: 0 auto; }
-  header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
-  }
-  .title-wrap { display: flex; flex-direction: column; gap: 2px; }
-  h1 { font-size: 22px; margin: 0; font-weight: 600; }
-  .sub { color: var(--text-secondary); margin: 0; font-size: 13px; }
-  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  button {
-    padding: 8px 16px;
-    font-size: 13px;
-    font-weight: 500;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    cursor: pointer;
-  }
-  button:focus-visible,
-  details > summary:focus-visible,
-  .chart-box:focus-visible {
-    outline: 2px solid #2563eb;
-    outline-offset: 2px;
-  }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-primary { background: #2563eb; color: #fff; }
-  .btn-start { background: #16a34a; color: #fff; }
-  .btn-stop { background: #dc2626; color: #fff; }
-  .btn-danger { background: #dc2626; color: #fff; }
-  .btn-plain { background: #fff; color: var(--text-primary); border-color: #cbd5e1; }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    font-size: 12px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    font-weight: 600;
-    border: 1px solid transparent;
-    white-space: nowrap;
-  }
-  .st-stopped { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
-  .st-running { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
-  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; border-color: #fef08a; }
-  .st-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
-  .msg { min-height: 20px; margin: 0 0 8px; font-size: 13px; }
-  .msg.error { color: #b91c1c; }
-  .msg.ok { color: #15803d; }
-  .notice {
-    margin: 0 0 16px;
-    padding: 10px 14px;
-    background: #fff7ed;
-    border: 1px solid #fed7aa;
-    border-radius: 8px;
-    color: #9a3412;
-    font-size: 13px;
-  }
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 16px;
-  }
-  .card h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
-  .card h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
-  .card #msgTable + .empty-note + h3,
-  .card .table-wrap + .empty-note + h3 { margin-top: 16px; }
-  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-  .panel-head h2 { margin: 0; }
   .sr-only {
     position: absolute;
     width: 1px;
@@ -113,43 +27,290 @@
     white-space: nowrap;
     border: 0;
   }
-  .section { margin-bottom: 16px; }
-  .panel-desc { font-size: 13px; color: var(--text-secondary); margin: -6px 0 12px; }
-  .lock-note {
-    margin: 0 0 12px;
-    padding: 8px 12px;
-    background: #fef9c3;
-    border: 1px solid #fef08a;
-    border-radius: 6px;
-    color: #854d0e;
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    background: var(--surface);
+    color: var(--text-primary);
+    margin: 0;
+    padding: 16px 20px 40px;
+    line-height: 1.45;
     font-size: 13px;
   }
-  .form-msg { margin: 10px 0 0; font-size: 13px; color: #b91c1c; }
+  .page {
+    max-width: 1000px;
+    margin: 0 auto;
+  }
+  body.view-list .detail-only { display: none !important; }
+  body.view-detail .list-only { display: none !important; }
+  body.view-detail li.job-row:not(.selected) { display: none !important; }
+
+  button, input, select {
+    font-family: inherit;
+    font-size: 13px;
+  }
+  button {
+    height: 32px;
+    padding: 0 12px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+  input:not([type="checkbox"]), select {
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #fff;
+    color: var(--text-primary);
+  }
+  input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    cursor: pointer;
+  }
+  input:disabled, select:disabled {
+    background: #f8fafc;
+    color: #94a3b8;
+    cursor: not-allowed;
+  }
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  details > summary:focus-visible,
+  .chart-box:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-start { background: #16a34a; color: #fff; }
+  .btn-stop { background: #dc2626; color: #fff; }
+  .btn-danger { background: #dc2626; color: #fff; }
+  .btn-plain { background: #fff; color: var(--text-primary); border-color: #cbd5e1; }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .st-stopped { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
+  .st-running { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; border-color: #fef08a; }
+  .st-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+
+  .top-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px 16px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 {
+    font-size: 18px;
+    font-weight: 700;
+    margin: 0;
+    line-height: 32px;
+    white-space: nowrap;
+  }
+  #clusterForm {
+    flex: 1 1 560px;
+    min-width: 0;
+  }
+  .cluster-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+  .inline-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  #src-brokers, #tgt-brokers {
+    width: 170px;
+    max-width: 100%;
+  }
+  .arrow {
+    color: var(--text-secondary);
+    font-size: 13px;
+  }
+  .lock-text {
+    font-size: 12px;
+    color: #854d0e;
+  }
+  #authPanel {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .auth-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+  }
+  .auth-tag {
+    font-size: 12px;
+    font-weight: 700;
+    width: 16px;
+    color: var(--text-secondary);
+  }
+  .check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .auth-row input:not([type="checkbox"]) {
+    width: 140px;
+  }
+  .auth-row select {
+    width: 145px;
+  }
+
+  .msg {
+    margin: 8px 0 0;
+    font-size: 13px;
+  }
+  .msg:empty { display: none; }
+  .msg.error { color: #b91c1c; }
+  .msg.ok { color: #15803d; }
+
+  .form-msg {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: #b91c1c;
+  }
+  .form-msg:empty { display: none; }
   .form-msg.ok { color: #15803d; }
-  #jobTable td { vertical-align: middle; }
-  #jobTable th.num, #jobTable td.num {
-    text-align: right;
+
+  .notice {
+    margin: 10px 0 0;
+    padding: 8px 12px;
+    background: #fff7ed;
+    border: 1px solid #fed7aa;
+    border-radius: 6px;
+    color: #9a3412;
+    font-size: 13px;
+  }
+
+  #summary {
+    display: flex;
+    align-items: baseline;
+    gap: 28px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .sum-item {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+  }
+  .sum-val {
+    font-size: 22px;
+    font-weight: 700;
     font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
   }
-  #jobTable td:first-child {
-    white-space: normal;
-    word-break: break-word;
-    overflow-wrap: anywhere;
+  .sum-lbl {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
   }
-  tr.job-row.selected td { background: #eff6ff; }
+
+  #addForm {
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .add-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  #addInput {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .back-row {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  #jobsList {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  li.job-row {
+    border-bottom: 1px solid var(--border);
+  }
+  .job-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 72px 110px 90px 90px 72px 34px;
+    grid-template-areas: "title badge spark rate lag action gear";
+    align-items: center;
+    gap: 8px;
+    padding: 10px 0;
+  }
+  .job-title {
+    grid-area: title;
+    min-width: 0;
+  }
   .job-name-btn {
+    height: auto;
     background: none;
     border: 0;
     padding: 0;
-    font: inherit;
+    font-size: 14px;
     font-weight: 600;
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
+    display: inline;
+    white-space: normal;
     word-break: break-word;
     overflow-wrap: anywhere;
   }
   .job-name-btn:hover { color: #2563eb; text-decoration: underline; }
+  .job-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #fef9c3;
+    color: #854d0e;
+    border: 1px solid #fef08a;
+    border-radius: 4px;
+    vertical-align: middle;
+  }
   .job-topics {
     font-size: 12px;
     color: var(--text-secondary);
@@ -164,76 +325,165 @@
     word-break: break-word;
     overflow-wrap: anywhere;
   }
-  #jobTable td.row-actions {
+  .job-main > .badge { grid-area: badge; justify-self: start; }
+  .job-spark {
+    grid-area: spark;
+    height: 24px;
+    display: flex;
+    align-items: center;
+  }
+  .job-spark svg { display: block; width: 100%; height: 24px; }
+  .job-rate {
+    grid-area: rate;
     text-align: right;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .row-actions button { padding: 6px 12px; font-size: 12px; }
-  .row-actions button + button { margin-left: 6px; }
-  .detail-head { margin-bottom: 12px; }
-  #detailName {
-    font-size: 18px;
-    margin: 0 0 4px;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-  }
-  #detailTopics {
-    margin: 0;
+  .job-lag {
+    grid-area: lag;
+    text-align: right;
     font-size: 13px;
     color: var(--text-secondary);
-    word-break: break-word;
-    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
-  .tablist {
+  .job-action {
+    grid-area: action;
+    width: 72px;
+    padding: 0 8px;
+  }
+  .job-gear {
+    grid-area: gear;
+    width: 34px;
+    padding: 0;
+    font-size: 15px;
+  }
+
+  .job-options {
+    background: #f8fafc;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+  }
+  .opt-line {
     display: flex;
-    gap: 4px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 16px;
     flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
   }
-  .tablist [role="tab"] {
-    background: none;
-    border: 0;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-    padding: 8px 14px;
-    margin-bottom: -1px;
-    font-size: 14px;
-    font-weight: 500;
+  .opt-line label,
+  .opt-form label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .opt-start { width: 150px; }
+  .opt-hint {
+    margin: 6px 0 0;
+    font-size: 12px;
     color: var(--text-secondary);
   }
-  .tablist [role="tab"][aria-selected="true"] {
-    color: #2563eb;
-    border-bottom-color: #2563eb;
-    font-weight: 600;
+  .opt-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
   }
-  .kpi-grid {
+  .opt-form input { width: 150px; }
+  .opt-confirm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: #991b1b;
+  }
+  .opt-msg {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: #b91c1c;
+  }
+  .opt-msg:empty { display: none; }
+
+  .empty-note {
+    margin: 14px 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  #jobDetail {
+    padding-top: 8px;
+  }
+  #idleNote {
+    margin: 12px 0;
+    padding: 12px 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+  }
+  .metrics-bar {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
+    gap: 8px;
+    padding: 10px 0 12px;
+    border-bottom: 1px solid var(--border);
   }
-  .kpi-label { font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
-  .kpi-value-row { display: flex; align-items: baseline; gap: 6px; }
-  .kpi-value {
-    font-size: 28px;
-    font-weight: 600;
+  .metric-item { min-width: 0; }
+  .metric-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .metric-val-row {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .metric-val {
+    font-size: 22px;
+    font-weight: 700;
     line-height: 1.2;
     font-variant-numeric: tabular-nums;
-    color: var(--text-primary);
   }
-  .kpi-unit { font-size: 13px; color: var(--text-secondary); }
-  .kpi-note { font-size: 12px; color: var(--text-secondary); margin-top: 6px; min-height: 18px; }
+  .metric-unit {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .metric-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+  .metric-note:empty { display: none; }
+
   .chart-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
+    gap: 16px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--border);
   }
-  .chart-sub { font-size: 12px; color: var(--text-secondary); margin: -8px 0 12px; }
+  .chart-head {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin: 0 0 6px;
+  }
   .chart-box {
     position: relative;
-    height: 220px;
+    height: 180px;
     width: 100%;
-    border-radius: 6px;
   }
   .chart-tip {
     position: absolute;
@@ -248,35 +498,55 @@
     white-space: nowrap;
     z-index: 10;
   }
+
   details {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  details details {
+    border-top: 1px solid var(--border);
+    border-bottom: 0;
+    margin-top: 12px;
   }
   details > summary {
     cursor: pointer;
-    padding: 12px 16px;
-    font-size: 14px;
+    padding: 12px 0;
+    font-size: 13px;
     font-weight: 600;
     color: var(--text-primary);
     user-select: none;
-    border-radius: 8px;
   }
-  details[open] > summary { border-bottom: 1px solid var(--border); border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-  .details-body { padding: 14px 16px; }
+  .details-body {
+    padding: 0 0 14px;
+  }
+
   .conn-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px 20px;
+    gap: 10px 20px;
+    margin-bottom: 14px;
   }
-  .conn-item { display: flex; flex-direction: column; gap: 4px; }
-  .conn-label { font-size: 12px; color: var(--text-secondary); }
-  .conn-meta { font-size: 13px; color: var(--text-primary); word-break: break-word; overflow-wrap: anywhere; }
+  .conn-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .conn-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .conn-meta {
+    font-size: 13px;
+    color: var(--text-primary);
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
   .conn {
     display: inline-flex;
     align-items: center;
     width: fit-content;
-    padding: 3px 10px;
+    padding: 2px 9px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 600;
@@ -285,27 +555,31 @@
   .conn-connected { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
   .conn-error { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
   .conn-disconnected { background: #eceff1; color: #455a64; border-color: #cfd8dc; }
+
   .table-wrap { width: 100%; overflow-x: auto; }
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 13px;
-    background: var(--surface);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
   }
   th, td {
     text-align: left;
-    padding: 8px 10px;
+    padding: 6px 8px;
     border-bottom: 1px solid #eee;
     white-space: nowrap;
   }
-  th { background: #f8f9fb; font-weight: 600; color: #555; }
+  th {
+    background: #f8f9fb;
+    font-weight: 600;
+    color: #555;
+  }
   tbody tr:last-child td { border-bottom: none; }
-  .empty-note { margin: 10px 0 0; font-size: 13px; color: var(--text-secondary); }
-  #msgTable { font-size: 12px; margin-top: 0; }
-  #msgTable th, #msgTable td { padding: 6px 10px; }
+
+  #msgTable { font-size: 12px; }
   #msgTable td.key, #msgTable td.val {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    max-width: 300px;
+    max-width: 260px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -313,6 +587,7 @@
   #msgTable td.status-forwarded { color: #16a34a; }
   #msgTable td.status-error { color: #dc2626; }
   #msgTable td.status-consumed { color: #854d0e; }
+
   #logBox {
     margin-top: 12px;
     background: #0f172a;
@@ -321,397 +596,232 @@
     font-size: 12px;
     padding: 12px;
     border-radius: 6px;
-    height: 220px;
+    height: 200px;
     overflow-y: auto;
     white-space: pre-wrap;
     word-break: break-word;
   }
-  .config-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-  }
-  .config-grid .card { padding: 14px; }
-  .job-form-wrap { max-width: 680px; }
-  label { display: block; font-size: 12px; color: #555; margin: 10px 0 4px; }
-  input, select {
-    width: 100%;
-    padding: 7px 9px;
-    font-size: 13px;
-    border: 1px solid #ccc;
-    border-radius: 4px;
-    background: #fff;
-    color: var(--text-primary);
-  }
-  .checkbox-row { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
-  .checkbox-row input { width: auto; }
-  .checkbox-row label { margin: 0; color: var(--text-primary); }
-  .hint { font-size: 11px; color: #777; margin: 2px 0 0 22px; }
-  .field-hint { font-size: 11px; color: #777; margin: 4px 0 0; }
-  .config-actions {
-    margin-top: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .job-actions {
-    margin-top: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .job-actions-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .delete-confirm {
-    margin-top: 12px;
-    padding: 12px;
-    background: #fef2f2;
-    border: 1px solid #fecaca;
-    border-radius: 6px;
-  }
-  .delete-confirm p {
-    margin: 0 0 10px;
-    font-size: 13px;
-    color: #991b1b;
-    word-break: break-word;
-  }
-  .delete-confirm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  .history-details { margin-top: 12px; }
-  @media (max-width: 900px) {
-    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+  @media (max-width: 720px) {
+    body { padding: 12px 12px 32px; }
+    .job-main {
+      grid-template-columns: minmax(0, 1fr) auto 72px 34px;
+      grid-template-areas:
+        "title badge action gear"
+        "spark rate lag lag";
+      gap: 6px 8px;
+    }
+    .job-spark { width: 100px; }
+    .job-rate, .job-lag { text-align: left; }
     .chart-grid { grid-template-columns: 1fr; }
-    .config-grid { grid-template-columns: 1fr; }
-  }
-  @media (max-width: 560px) {
-    body { padding: 12px; }
-    .kpi-grid { grid-template-columns: 1fr; }
     .conn-grid { grid-template-columns: 1fr; }
-    #jobTable thead {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      margin: -1px;
-      overflow: hidden;
-      clip: rect(0, 0, 0, 0);
-      white-space: nowrap;
-      border: 0;
+  }
+
+  @media (max-width: 480px) {
+    #src-brokers, #tgt-brokers { width: 130px; }
+    .sum-val { font-size: 18px; }
+    .metric-val { font-size: 17px; }
+    .metric-unit { display: none; }
+    .job-main {
+      grid-template-columns: minmax(0, 1fr) auto 64px 32px;
     }
-    #jobTable, #jobTable tbody { display: block; width: 100%; }
-    #jobTable tr.job-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px 12px;
-      padding: 12px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      margin-bottom: 10px;
-      background: var(--surface);
-    }
-    #jobTable tr.job-row:last-child { margin-bottom: 0; }
-    #jobTable tr.job-row.selected {
-      background: #eff6ff;
-      border-color: #93c5fd;
-    }
-    #jobTable tr.job-row td {
-      display: block;
-      padding: 0;
-      border: 0;
-      background: transparent;
-      white-space: normal;
-    }
-    #jobTable tr.job-row td:first-child { flex: 1 1 100%; }
-    #jobTable tr.job-row td.num { text-align: left; font-size: 12px; }
-    #jobTable td[data-label]::before {
-      content: attr(data-label) " ";
-      color: var(--text-secondary);
-      font-weight: 400;
-    }
-    #jobTable tr.job-row td.row-actions {
-      margin-left: auto;
-      text-align: right;
-    }
+    .job-action { width: 64px; }
+    .job-gear { width: 32px; }
   }
 </style>
 </head>
-<body>
-  <div class="container">
-    <header>
-      <div class="title-wrap">
-        <h1>Kafka Bridge</h1>
-        <p class="sub">클러스터 A에서 받은 메시지를 클러스터 B로 전달합니다.</p>
-      </div>
-      <div class="controls">
-        <button id="clustersBtn" class="btn-plain" type="button" aria-expanded="false" aria-controls="clusterPanel">클러스터 연결</button>
-        <button id="addJobBtn" class="btn-primary" type="button">작업 추가</button>
-      </div>
+<body class="view-list">
+  <div class="page">
+    <header class="top-bar">
+      <h1>Kafka Bridge</h1>
+      <form id="clusterForm">
+        <div class="cluster-main">
+          <label class="inline-field" for="src-brokers">A <input id="src-brokers" placeholder="localhost:9092" autocomplete="off" /></label>
+          <span class="arrow" aria-hidden="true">→</span>
+          <label class="inline-field" for="tgt-brokers">B <input id="tgt-brokers" placeholder="localhost:9093" autocomplete="off" /></label>
+          <button id="authBtn" class="btn-plain" type="button" aria-expanded="false" aria-controls="authPanel">로그인 없음</button>
+          <button id="saveClustersBtn" class="btn-primary" type="submit" hidden>저장</button>
+          <button id="resetClustersBtn" class="btn-plain" type="button" hidden>되돌리기</button>
+          <span id="clusterLockNote" class="lock-text" hidden>실행 중에는 주소를 바꿀 수 없습니다</span>
+        </div>
+        <div id="authPanel" hidden>
+          <div class="auth-row">
+            <span class="auth-tag">A</span>
+            <label class="check-label" for="src-ssl"><input type="checkbox" id="src-ssl" /> SSL</label>
+            <label class="sr-only" for="src-sasl-mechanism">A 인증 방식</label>
+            <select id="src-sasl-mechanism">
+              <option value="none">인증 없음</option>
+              <option value="plain">PLAIN</option>
+              <option value="scram-sha-256">SCRAM-SHA-256</option>
+              <option value="scram-sha-512">SCRAM-SHA-512</option>
+            </select>
+            <label class="sr-only" for="src-sasl-username">A 아이디</label>
+            <input id="src-sasl-username" placeholder="아이디" autocomplete="off" />
+            <label class="sr-only" for="src-sasl-password">A 비밀번호</label>
+            <input id="src-sasl-password" type="password" placeholder="비밀번호" autocomplete="new-password" />
+          </div>
+          <div class="auth-row">
+            <span class="auth-tag">B</span>
+            <label class="check-label" for="tgt-ssl"><input type="checkbox" id="tgt-ssl" /> SSL</label>
+            <label class="sr-only" for="tgt-sasl-mechanism">B 인증 방식</label>
+            <select id="tgt-sasl-mechanism">
+              <option value="none">인증 없음</option>
+              <option value="plain">PLAIN</option>
+              <option value="scram-sha-256">SCRAM-SHA-256</option>
+              <option value="scram-sha-512">SCRAM-SHA-512</option>
+            </select>
+            <label class="sr-only" for="tgt-sasl-username">B 아이디</label>
+            <input id="tgt-sasl-username" placeholder="아이디" autocomplete="off" />
+            <label class="sr-only" for="tgt-sasl-password">B 비밀번호</label>
+            <input id="tgt-sasl-password" type="password" placeholder="비밀번호" autocomplete="new-password" />
+          </div>
+        </div>
+        <p id="clusterFormMsg" class="form-msg" role="alert"></p>
+      </form>
     </header>
 
     <div id="msg" class="msg" role="status" aria-live="polite"></div>
     <div id="metricsNotice" class="notice" role="alert" hidden>서버에서 지표 데이터를 가져오지 못했습니다. 연결 상태를 확인하세요.</div>
 
-    <section id="clusterPanel" class="section card" aria-label="클러스터 연결 설정" hidden>
-      <div class="panel-head">
-        <h2>클러스터 연결</h2>
-        <button id="closeClustersBtn" class="btn-plain" type="button">닫기</button>
+    <div id="summary" class="list-only">
+      <div class="sum-item">
+        <span id="sum-running" class="sum-val">0</span>
+        <span class="sum-lbl">실행 중</span>
       </div>
-      <p class="panel-desc">보내는 쪽 A와 받는 쪽 B 연결 정보는 모든 작업이 함께 씁니다.</p>
-      <form id="clusterForm">
-        <p id="clusterLockNote" class="lock-note" hidden>실행 중인 작업이 있으면 클러스터 연결 설정을 바꿀 수 없습니다.</p>
-        <fieldset id="clusterFields">
-          <div class="config-grid">
-            <div class="card">
-              <h2>보내는 쪽 A</h2>
-              <label for="src-brokers">브로커 주소 (콤마로 구분, 예: host1:9092,host2:9092)</label>
-              <input id="src-brokers" placeholder="localhost:9092" />
-              <div class="checkbox-row">
-                <input type="checkbox" id="src-ssl" />
-                <label for="src-ssl">SSL 사용</label>
-              </div>
-              <label for="src-sasl-mechanism">인증 방식 (SASL)</label>
-              <select id="src-sasl-mechanism">
-                <option value="none">없음</option>
-                <option value="plain">PLAIN</option>
-                <option value="scram-sha-256">SCRAM-SHA-256</option>
-                <option value="scram-sha-512">SCRAM-SHA-512</option>
-              </select>
-              <label for="src-sasl-username">아이디</label>
-              <input id="src-sasl-username" autocomplete="off" />
-              <label for="src-sasl-password">비밀번호</label>
-              <input id="src-sasl-password" type="password" autocomplete="new-password" />
-            </div>
-
-            <div class="card">
-              <h2>받는 쪽 B</h2>
-              <label for="tgt-brokers">브로커 주소 (콤마로 구분)</label>
-              <input id="tgt-brokers" placeholder="localhost:9093" />
-              <div class="checkbox-row">
-                <input type="checkbox" id="tgt-ssl" />
-                <label for="tgt-ssl">SSL 사용</label>
-              </div>
-              <label for="tgt-sasl-mechanism">인증 방식 (SASL)</label>
-              <select id="tgt-sasl-mechanism">
-                <option value="none">없음</option>
-                <option value="plain">PLAIN</option>
-                <option value="scram-sha-256">SCRAM-SHA-256</option>
-                <option value="scram-sha-512">SCRAM-SHA-512</option>
-              </select>
-              <label for="tgt-sasl-username">아이디</label>
-              <input id="tgt-sasl-username" autocomplete="off" />
-              <label for="tgt-sasl-password">비밀번호</label>
-              <input id="tgt-sasl-password" type="password" autocomplete="new-password" />
-            </div>
-          </div>
-          <div class="config-actions">
-            <button id="saveClustersBtn" class="btn-primary" type="submit">클러스터 저장</button>
-          </div>
-        </fieldset>
-        <p id="clusterFormMsg" class="form-msg" role="alert"></p>
-      </form>
-    </section>
-
-    <section class="section card" aria-label="전달 작업 목록">
-      <h2>전달 작업 목록</h2>
-      <div class="table-wrap">
-        <table id="jobTable">
-          <thead>
-            <tr>
-              <th>작업</th>
-              <th>상태</th>
-              <th class="num">건/초</th>
-              <th class="num">밀림</th>
-              <th><span class="sr-only">동작</span></th>
-            </tr>
-          </thead>
-          <tbody id="jobsBody"></tbody>
-        </table>
+      <div class="sum-item">
+        <span id="sum-rate" class="sum-val">0</span>
+        <span class="sum-lbl">건/초</span>
       </div>
-      <p id="jobsEmpty" class="empty-note" hidden>등록된 작업이 없습니다. 위의 "작업 추가" 버튼을 눌러 새 전달 작업을 만드세요.</p>
-    </section>
+      <div class="sum-item">
+        <span id="sum-lag" class="sum-val">0</span>
+        <span class="sum-lbl">밀림</span>
+      </div>
+    </div>
 
-    <section id="jobDetail" class="section card" aria-label="선택한 작업 상세" hidden>
-      <div class="detail-head">
-        <h2 id="detailName"></h2>
-        <p id="detailTopics"></p>
+    <form id="addForm" class="list-only">
+      <div class="add-bar">
+        <label class="sr-only" for="addInput">새 전달 작업 토픽</label>
+        <input id="addInput" placeholder="보내는 토픽 > 받는 토픽" autocomplete="off" />
+        <button id="addBtn" class="btn-primary" type="submit">추가</button>
+      </div>
+      <p id="addMsg" class="form-msg" role="alert"></p>
+    </form>
+
+    <div class="back-row detail-only">
+      <button id="backBtn" class="btn-plain" type="button">← 목록</button>
+    </div>
+
+    <ul id="jobsList"></ul>
+    <p id="jobsEmpty" class="empty-note" hidden>등록된 작업이 없습니다. 위 입력칸에 토픽을 적어 추가하세요.</p>
+
+    <section id="jobDetail" class="detail-only" aria-label="작업 상세" hidden>
+      <p id="idleNote" hidden>멈춰 있습니다. "시작"을 누르면 여기에 현황이 나옵니다.</p>
+
+      <div id="liveArea">
+        <div class="metrics-bar">
+          <div class="metric-item">
+            <div class="metric-label">초당 전달</div>
+            <div class="metric-val-row">
+              <span id="m-rate" class="metric-val">0</span>
+              <span class="metric-unit">건/초</span>
+            </div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label">누적 전달</div>
+            <div class="metric-val-row">
+              <span id="m-total" class="metric-val">0</span>
+            </div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label">밀림</div>
+            <div class="metric-val-row">
+              <span id="m-lag" class="metric-val">0</span>
+            </div>
+            <div id="m-lag-note" class="metric-note"></div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label">오류</div>
+            <div class="metric-val-row">
+              <span id="m-errors" class="metric-val">0</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-grid">
+          <div>
+            <h2 class="chart-head">전달 속도 (건/초)</h2>
+            <div id="chart-rate" class="chart-box" tabindex="0" role="img" aria-label="전달 속도 (건/초) 그래프"></div>
+          </div>
+          <div>
+            <h2 class="chart-head">밀림 (건)</h2>
+            <div id="chart-lag" class="chart-box" tabindex="0" role="img" aria-label="밀림 (건) 그래프"></div>
+          </div>
+        </div>
+
+        <details id="infoDetails">
+          <summary>자세히</summary>
+          <div class="details-body">
+            <div class="conn-grid">
+              <div class="conn-item">
+                <span class="conn-label">A</span>
+                <span id="conn-source" class="conn conn-disconnected">연결 안 됨</span>
+              </div>
+              <div class="conn-item">
+                <span class="conn-label">B</span>
+                <span id="conn-target" class="conn conn-disconnected">연결 안 됨</span>
+              </div>
+              <div class="conn-item">
+                <span class="conn-label">마지막 전달</span>
+                <span id="m-last-forwarded" class="conn-meta">-</span>
+              </div>
+              <div class="conn-item">
+                <span class="conn-label">마지막 오류</span>
+                <span id="m-last-error" class="conn-meta">-</span>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>파티션</th><th>전달 위치</th><th>끝 위치</th><th>밀림</th><th>전달 시각</th></tr>
+                </thead>
+                <tbody id="partitionBody"></tbody>
+              </table>
+            </div>
+            <p id="partitionEmpty" class="empty-note">파티션 정보가 없습니다.</p>
+
+            <details>
+              <summary>그래프 값 표</summary>
+              <div class="details-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>시각</th><th>건/초</th><th>오류</th><th>밀림</th></tr>
+                    </thead>
+                    <tbody id="historyBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+          </div>
+        </details>
       </div>
 
-      <div class="tablist" role="tablist" aria-label="작업 상세 탭">
-        <button id="tab-status" type="button" role="tab" aria-selected="true" aria-controls="panel-status" tabindex="0">현황</button>
-        <button id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1">설정</button>
-        <button id="tab-logs" type="button" role="tab" aria-selected="false" aria-controls="panel-logs" tabindex="-1">메시지와 로그</button>
-      </div>
-
-      <div id="panel-status" role="tabpanel" aria-labelledby="tab-status">
-        <section class="section" aria-label="주요 지표">
-          <div class="kpi-grid">
-            <div class="card">
-              <div class="kpi-label">초당 전달</div>
-              <div class="kpi-value-row">
-                <span id="m-rate" class="kpi-value">0</span>
-                <span class="kpi-unit">건/초</span>
-              </div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">누적 전달</div>
-              <div class="kpi-value-row">
-                <span id="m-total" class="kpi-value">0</span>
-              </div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">밀린 메시지</div>
-              <div class="kpi-value-row">
-                <span id="m-lag" class="kpi-value">0</span>
-              </div>
-              <div id="m-lag-note" class="kpi-note"></div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">전송 오류</div>
-              <div class="kpi-value-row">
-                <span id="m-errors" class="kpi-value">0</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="section" aria-label="추이 그래프">
-          <div class="chart-grid">
-            <div class="card">
-              <h2>전달 속도 (건/초)</h2>
-              <p class="chart-sub">최근 15분, 5초 간격</p>
-              <div id="chart-rate" class="chart-box" tabindex="0" role="img" aria-label="전달 속도 (건/초) 그래프"></div>
-            </div>
-            <div class="card">
-              <h2>밀린 메시지 (건)</h2>
-              <p class="chart-sub">최근 15분, 5초 간격</p>
-              <div id="chart-lag" class="chart-box" tabindex="0" role="img" aria-label="밀린 메시지 (건) 그래프"></div>
-            </div>
-          </div>
-          <details class="history-details">
-            <summary>그래프 값을 표로 보기</summary>
-            <div class="details-body">
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr><th>시각</th><th>초당 전달</th><th>오류</th><th>밀린 메시지</th></tr>
-                  </thead>
-                  <tbody id="historyBody"></tbody>
-                </table>
-              </div>
-            </div>
-          </details>
-        </section>
-
-        <section class="section card" aria-label="연결 상태">
-          <h2>연결 상태</h2>
-          <div class="conn-grid">
-            <div class="conn-item">
-              <span class="conn-label">보내는 쪽 A</span>
-              <span id="conn-source" class="conn conn-disconnected">연결 안 됨</span>
-            </div>
-            <div class="conn-item">
-              <span class="conn-label">받는 쪽 B</span>
-              <span id="conn-target" class="conn conn-disconnected">연결 안 됨</span>
-            </div>
-            <div class="conn-item">
-              <span class="conn-label">마지막 전달</span>
-              <span id="m-last-forwarded" class="conn-meta">-</span>
-            </div>
-            <div class="conn-item">
-              <span class="conn-label">마지막 오류</span>
-              <span id="m-last-error" class="conn-meta">-</span>
-            </div>
-          </div>
-        </section>
-
-        <section class="section card" aria-label="파티션 상태">
-          <h2>파티션 상태</h2>
+      <details id="logsDetails">
+        <summary>최근 메시지와 로그</summary>
+        <div class="details-body">
           <div class="table-wrap">
-            <table>
+            <table id="msgTable">
               <thead>
-                <tr><th>파티션</th><th>마지막 전달 위치</th><th>A의 끝 위치</th><th>밀린 메시지</th><th>마지막 전달 시각</th></tr>
+                <tr><th>시각</th><th>상태</th><th>파티션/오프셋</th><th>Key</th><th>Value</th></tr>
               </thead>
-              <tbody id="partitionBody"></tbody>
+              <tbody id="msgTableBody"></tbody>
             </table>
           </div>
-          <p id="partitionEmpty" class="empty-note">표시할 파티션 정보가 없습니다.</p>
-        </section>
-      </div>
-
-      <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
-        <form id="jobForm" class="job-form-wrap">
-          <p id="jobLockNote" class="lock-note" hidden>작업이 실행 중일 때는 설정을 바꿀 수 없습니다. 먼저 작업을 중지하세요.</p>
-          <fieldset id="jobFields">
-            <label for="job-name">작업 이름</label>
-            <input id="job-name" placeholder="예: 주문 이벤트 전달" />
-            <p class="field-hint">비우면 토픽 이름으로 만듭니다.</p>
-
-            <label for="job-source-topic">보내는 토픽 (A)</label>
-            <input id="job-source-topic" placeholder="source-topic" required />
-
-            <label for="job-target-topic">받는 토픽 (B)</label>
-            <input id="job-target-topic" placeholder="target-topic" required />
-
-            <label for="job-group">그룹 ID</label>
-            <input id="job-group" placeholder="비우면 자동 생성" />
-            <p class="field-hint">비우면 자동으로 만듭니다. 다른 작업과 같으면 안 되고, 바꾸면 이어서 전달하던 위치가 새로 정해집니다.</p>
-
-            <label for="job-start-from">시작 위치</label>
-            <select id="job-start-from">
-              <option value="resume">이어서 — 마지막으로 처리한 다음부터 (새 그룹이면 최신부터)</option>
-              <option value="latest">최신부터 — 시작 시점 이후 들어오는 메시지만</option>
-              <option value="earliest">처음부터 — 토픽에 남아 있는 가장 오래된 메시지부터</option>
-            </select>
-            <p class="field-hint">"시작"을 누를 때마다 적용됩니다. 처음부터는 이미 보낸 메시지도 다시 보내 B에 중복이 생깁니다. 최신부터/처음부터는 그룹의 오프셋을 옮깁니다. 서버 재시작 시 자동 시작과 장애 후 자동 복구는 항상 "이어서"로 동작합니다.</p>
-
-            <div class="checkbox-row">
-              <input type="checkbox" id="job-preserve-timestamp" />
-              <label for="job-preserve-timestamp">원본 시각 유지</label>
-            </div>
-            <div class="hint">오래된 메시지를 옮기면 타겟 토픽의 보존 기간(retention)에 걸려 바로 삭제될 수 있습니다.</div>
-
-            <div class="checkbox-row">
-              <input type="checkbox" id="job-preserve-partition" />
-              <label for="job-preserve-partition">원본 파티션 번호 유지</label>
-            </div>
-            <div class="hint">타겟 토픽의 파티션 수가 소스 이상이어야 합니다(시작 시 확인).</div>
-
-            <div class="job-actions">
-              <div class="job-actions-left">
-                <button id="saveJobBtn" class="btn-primary" type="submit">저장</button>
-                <button id="cancelJobBtn" class="btn-plain" type="button">취소</button>
-              </div>
-              <button id="deleteJobBtn" class="btn-danger" type="button">작업 삭제</button>
-            </div>
-          </fieldset>
-          <p id="jobFormMsg" class="form-msg" role="alert"></p>
-          <div id="deleteConfirm" class="delete-confirm" hidden>
-            <p id="deleteConfirmText">이 작업을 삭제할까요?</p>
-            <div class="delete-confirm-actions">
-              <button id="confirmDeleteBtn" class="btn-danger" type="button">삭제 확인</button>
-              <button id="cancelDeleteBtn" class="btn-plain" type="button">취소</button>
-            </div>
-          </div>
-        </form>
-      </div>
-
-      <div id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
-        <h3>최근 메시지</h3>
-        <div class="table-wrap">
-          <table id="msgTable">
-            <thead>
-              <tr><th>시각</th><th>상태</th><th>파티션/오프셋</th><th>Key</th><th>Value</th></tr>
-            </thead>
-            <tbody id="msgTableBody"></tbody>
-          </table>
+          <p id="msgEmpty" class="empty-note" hidden>최근 메시지가 없습니다.</p>
+          <div id="logBox"></div>
         </div>
-        <p id="msgEmpty" class="empty-note" hidden>표시할 최근 메시지가 없습니다.</p>
-        <h3>로그</h3>
-        <div id="logBox"></div>
-      </div>
+      </details>
     </section>
   </div>
 

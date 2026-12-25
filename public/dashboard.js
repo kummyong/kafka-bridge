@@ -4,11 +4,13 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const POLL_MS = 3000;
   const THREE_MIN_MS = 3 * 60 * 1000;
-  const CHART_HEIGHT = 220;
+  const CHART_HEIGHT = 180;
 
   const byId = (id) => document.getElementById(id);
 
   const els = {
+    idleNote: byId('idleNote'),
+    liveArea: byId('liveArea'),
     rate: byId('m-rate'),
     total: byId('m-total'),
     lag: byId('m-lag'),
@@ -183,7 +185,7 @@
       } else {
         els.lag.textContent = formatInt(data.lag);
         if (els.lagNote) {
-          els.lagNote.textContent = 'A에 쌓였지만 아직 전달하지 못한 수';
+          els.lagNote.textContent = '';
         }
       }
     }
@@ -704,8 +706,20 @@
     }
   }
 
+  function setIdleVisibility(mode) {
+    if (els.idleNote) els.idleNote.hidden = mode !== 'idle';
+    if (els.liveArea) els.liveArea.hidden = mode !== 'live';
+  }
+
+  function isIdleData(data) {
+    const stats = data.stats || {};
+    const stoppedOrError = data.status === 'stopped' || data.status === 'error';
+    return stoppedOrError && Number(stats.produced ?? 0) === 0 && Number(stats.errors ?? 0) === 0;
+  }
+
   function resetView() {
     lastData = null;
+    setIdleVisibility('none');
     if (els.rate) els.rate.textContent = '—';
     if (els.total) els.total.textContent = '—';
     if (els.lag) els.lag.textContent = '—';
@@ -725,9 +739,13 @@
 
   function applyMetrics(data) {
     lastData = data;
+    const idle = isIdleData(data);
+    setIdleVisibility(idle ? 'idle' : 'live');
     updateCards(data);
     renderPartitions(data.partitions);
-    updateCharts(data);
+    if (!idle) {
+      updateCharts(data);
+    }
     renderHistoryTable(data);
   }
 

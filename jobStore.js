@@ -125,25 +125,29 @@ function buildValidatedJob(id, raw, existingJobs) {
   const sourceTopic = validateTopic(raw.sourceTopic, '원본');
   const targetTopic = validateTopic(raw.targetTopic, '대상');
 
+  const autoName = `${sourceTopic} → ${targetTopic}`;
   let name = typeof raw.name === 'string' ? raw.name.trim() : '';
   if (!name) {
-    name = `${sourceTopic} → ${targetTopic}`;
+    name = autoName;
   }
-  if (name.length > 100) {
+  if (name !== autoName && name.length > 100) {
     throw createError('작업 이름은 100자를 초과할 수 없습니다.', 400);
   }
 
   let groupId = typeof raw.groupId === 'string' ? raw.groupId.trim() : '';
+  const usedGroupIds = new Set(existingJobs.filter((j) => j.id !== id).map((j) => j.groupId));
   if (!groupId) {
-    groupId = `kafka-bridge-${sourceTopic}`;
+    const baseGroupId = `kafka-bridge-${sourceTopic}`;
+    groupId = baseGroupId;
+    let suffix = 2;
+    while (usedGroupIds.has(groupId)) {
+      groupId = `${baseGroupId}-${suffix++}`;
+    }
+  } else if (usedGroupIds.has(groupId)) {
+    throw createError(`이미 다른 작업에서 사용 중인 컨슈머 그룹 ID입니다: ${groupId}`, 409);
   }
   if (groupId.length > 255) {
     throw createError('컨슈머 그룹 ID는 255자를 초과할 수 없습니다.', 400);
-  }
-
-  const conflict = existingJobs.find((j) => j.id !== id && j.groupId === groupId);
-  if (conflict) {
-    throw createError(`이미 다른 작업에서 사용 중인 컨슈머 그룹 ID입니다: ${groupId}`, 409);
   }
 
   const startFrom = VALID_START_FROM.has(raw.startFrom) ? raw.startFrom : 'resume';

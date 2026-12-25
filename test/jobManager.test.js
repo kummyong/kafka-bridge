@@ -83,7 +83,7 @@ class FakeBridge extends EventEmitter {
     this.lastForwardedAt = null;
     this.connections = { source: 'disconnected', target: 'disconnected' };
     this.partitions = [];
-    this.history = [];
+    this.history = { intervalMs: 5000, points: [] };
     this.messages = [];
     this.start = jest.fn(async () => {
       this.status = 'starting';
@@ -113,7 +113,12 @@ class FakeBridge extends EventEmitter {
       lastForwardedAt: this.lastForwardedAt,
       connections: { ...this.connections },
       partitions: [...this.partitions],
-      history: [...this.history],
+      history: Array.isArray(this.history)
+        ? [...this.history]
+        : {
+            intervalMs: this.history?.intervalMs ?? 5000,
+            points: Array.isArray(this.history?.points) ? [...this.history.points] : [],
+          },
     };
   }
 
@@ -218,6 +223,7 @@ test('listJobs keeps store order and merges runtime metrics', () => {
     ratePerSec: 5.5,
     lag: 10,
     connections: { source: 'connected', target: 'connected' },
+    recentRates: [],
   });
   expect(list[1]).toMatchObject({
     id: 'j2',
@@ -229,10 +235,42 @@ test('listJobs keeps store order and merges runtime metrics', () => {
     ratePerSec: 0,
     lag: null,
     connections: { source: 'disconnected', target: 'disconnected' },
+    recentRates: [],
   });
 
   b1.lag = null;
   expect(manager.listJobs()[0].lag).toBeNull();
+});
+
+test('listJobs computes up to 24 finished recentRates rounded to 2 decimals', () => {
+  const { manager } = makeSetup({
+    jobs: [
+      { id: 'j1', name: 'One', sourceTopic: 'a', targetTopic: 'b', groupId: 'g1', startFrom: 'latest', preserveTimestamp: false, preservePartition: false, autoStart: false },
+      { id: 'j2', name: 'Two', sourceTopic: 'c', targetTopic: 'd', groupId: 'g2', startFrom: 'latest', preserveTimestamp: false, preservePartition: false, autoStart: false },
+    ],
+  });
+
+  expect(manager.listJobs()[1].recentRates).toEqual([]);
+
+  const b1 = manager.getBridge('j1');
+  b1.history = {
+    intervalMs: 5000,
+    points: [{ time: 1000, produced: 10, errors: 0, lag: 0 }],
+  };
+  expect(manager.listJobs()[0].recentRates).toEqual([]);
+
+  const points = [];
+  for (let i = 1; i <= 26; i++) {
+    points.push({ time: i * 5000, produced: i, errors: 0, lag: 0 });
+  }
+  points[2].produced = 7;
+  points.push({ time: 27 * 5000, produced: 999, errors: 0, lag: 0 });
+  b1.history = { intervalMs: 3000, points };
+
+  const rates = manager.listJobs()[0].recentRates;
+  expect(rates).toHaveLength(24);
+  expect(rates[0]).toBe(2.33);
+  expect(rates[23]).toBe(8.67);
 });
 
 test('updateJob, deleteJob, and saveClusters block with 409 when active', async () => {

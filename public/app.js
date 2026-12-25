@@ -15,7 +15,24 @@
     consumed: '받음',
   };
 
-  const TABS = ['status', 'settings', 'logs'];
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const CLUSTER_INPUT_IDS = [
+    'src-brokers',
+    'src-ssl',
+    'src-sasl-mechanism',
+    'src-sasl-username',
+    'src-sasl-password',
+    'tgt-brokers',
+    'tgt-ssl',
+    'tgt-sasl-mechanism',
+    'tgt-sasl-username',
+    'tgt-sasl-password',
+  ];
+
+  function el(id) {
+    return document.getElementById(id);
+  }
 
   function formatMessageTime(raw) {
     if (raw === null || raw === undefined) return raw;
@@ -43,35 +60,6 @@
     return n.toLocaleString('ko-KR', { maximumFractionDigits: 1 });
   }
 
-  function el(id) {
-    return document.getElementById(id);
-  }
-
-  let jobs = [];
-  let jobsLoadedOnce = false;
-  let selectedJobId = null;
-  let isAddMode = false;
-  let prevSelectedJobId = null;
-  let activeTab = 'status';
-  let dashboardJobId = undefined;
-
-  // Per-job in-flight control action: Map<id, { mode: 'starting' | 'stopping', seq: number }>
-  const pendingActions = new Map();
-  let actionSeq = 0;
-  const rowMap = new Map();
-
-  let jobsPollInFlight = false;
-  let jobsMutationEpoch = 0;
-  let logsPollEpoch = null;
-  let logsEpoch = 0;
-
-  let jobSaveInFlight = false;
-  let jobDeleteInFlight = false;
-  let clusterSaveInFlight = false;
-  let clusterLoadEpoch = 0;
-  let clusterLoadReady = false;
-  let loadedClusters = { source: null, target: null };
-
   function formatKafkaError(msg) {
     const str = String(msg ?? '');
     if (str.trim() === 'Connection error:') {
@@ -79,6 +67,29 @@
     }
     return str;
   }
+
+  let jobs = [];
+  let selectedJobId = null;
+  let dashboardJobId = undefined;
+
+  // Per-job in-flight start/stop: Map<id, { mode: 'starting' | 'stopping', seq: number }>
+  const pendingActions = new Map();
+  // Per-job in-flight option/edit/delete: Set<id>
+  const savingJobs = new Set();
+  let actionSeq = 0;
+  const rowMap = new Map();
+
+  let addInFlight = false;
+  let jobsPollInFlight = false;
+  let jobsMutationEpoch = 0;
+  let logsPollEpoch = null;
+  let logsEpoch = 0;
+
+  let clusterSaveInFlight = false;
+  let clusterLoadInFlight = false;
+  let clusterLoadEpoch = 0;
+  let clusterLoadReady = false;
+  let loadedClusters = { source: null, target: null };
 
   let msgTimer = null;
 
@@ -160,7 +171,9 @@
   function isJobEditable(job) {
     if (!job) return false;
     if (pendingActions.has(job.id)) return false;
-    return job.status === 'stopped' || job.status === 'error';
+    if (savingJobs.has(job.id)) return false;
+    const st = job.status || 'stopped';
+    return st === 'stopped' || st === 'error';
   }
 
   function hasAnyRunningJob() {
@@ -187,86 +200,465 @@
     return false;
   }
 
-  function createRowElements(jobId) {
-    const tr = document.createElement('tr');
-    tr.className = 'job-row';
+  function autoJobName(sourceTopic, targetTopic) {
+    return `${sourceTopic || ''} → ${targetTopic || ''}`;
+  }
 
-    const tdName = document.createElement('td');
+  function mergeJobRecord(prev, next) {
+    if (!prev) return Object.assign({}, next);
+    return Object.assign({}, prev, next);
+  }
+
+  function renderSummary() {
+    const runEl = el('sum-running');
+    const rateEl = el('sum-rate');
+    const lagEl = el('sum-lag');
+
+    let runningCount = 0;
+    let rateSum = 0;
+    let lagSum = 0;
+    let hasKnownLag = false;
+    let runningHasConnErr = false;
+
+    for (const j of jobs) {
+      if (j.status === 'running') {
+        runningCount += 1;
+        if (hasConnectionError(j)) {
+          runningHasConnErr = true;
+        }
+      }
+      if (typeof j.ratePerSec === 'number' && Number.isFinite(j.ratePerSec)) {
+        rateSum += j.ratePerSec;
+      }
+      if (typeof j.lag === 'number' && Number.isFinite(j.lag)) {
+        hasKnownLag = true;
+        lagSum += j.lag;
+      }
+    }
+
+    if (runEl) runEl.textContent = formatInt(runningCount);
+    if (rateEl) rateEl.textContent = formatRate(rateSum);
+    if (lagEl) {
+      if (!hasKnownLag) {
+        lagEl.textContent = '—';
+      } else if (runningHasConnErr) {
+        lagEl.textContent = `최소 ${formatInt(lagSum)}`;
+      } else {
+        lagEl.textContent = formatInt(lagSum);
+      }
+    }
+  }
+
+  function renderSparkline(container, recentRates) {
+    const rates = Array.isArray(recentRates)
+      ? recentRates.filter((v) => typeof v === 'number' && Number.isFinite(v))
+      : [];
+    let maxVal = 0;
+    for (const v of rates) {
+      if (v > maxVal) maxVal = v;
+    }
+    if (rates.length === 0 || maxVal <= 0) {
+      container.textContent = '';
+      return;
+    }
+
+    const width = 110;
+    const height = 24;
+    const top = 2;
+    const bottom = 22;
+    const drawH = bottom - top;
+
+    const yFor = (val) => {
+      const clamped = Math.max(0, val);
+      const ratio = clamped / maxVal;
+      return (bottom - ratio * drawH).toFixed(1);
+    };
+
+    let points;
+    if (rates.length === 1) {
+      const y = yFor(rates[0]);
+      points = `45,${y} 65,${y}`;
+    } else {
+      const step = width / (rates.length - 1);
+      points = rates
+        .map((v, i) => `${(i * step).toFixed(1)},${yFor(v)}`)
+        .join(' ');
+    }
+
+    let svg = container.querySelector('svg');
+    let polyline = svg ? svg.querySelector('polyline') : null;
+    if (!svg || !polyline) {
+      container.textContent = '';
+      svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('width', String(width));
+      svg.setAttribute('height', String(height));
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', '최근 2분 속도');
+      polyline = document.createElementNS(SVG_NS, 'polyline');
+      polyline.setAttribute('fill', 'none');
+      polyline.setAttribute('stroke', 'var(--series-rate)');
+      polyline.setAttribute('stroke-width', '2');
+      polyline.setAttribute('stroke-linecap', 'round');
+      polyline.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(polyline);
+      container.appendChild(svg);
+    }
+    polyline.setAttribute('points', points);
+  }
+
+  function buildOptHintText(job, editable, startVal, tsChecked, partChecked) {
+    if (!editable) {
+      return '실행 중에는 바꿀 수 없습니다.';
+    }
+    const parts = [];
+    if (startVal === 'resume') {
+      parts.push("처음 시작하는 작업은 그때부터 새로 들어오는 메시지만 전달합니다. 이미 쌓인 것도 보내려면 '처음부터'를 고르세요.");
+    } else if (startVal === 'earliest') {
+      parts.push('시작할 때마다 이미 보낸 메시지도 다시 보냅니다.');
+    } else if (startVal === 'latest') {
+      parts.push('멈춘 동안 쌓인 메시지는 건너뜁니다.');
+    }
+    if (tsChecked) {
+      parts.push('오래된 메시지는 B의 보존 기간에 걸려 지워질 수 있습니다.');
+    }
+    if (partChecked) {
+      parts.push('B의 파티션 수가 A 이상이어야 합니다.');
+    }
+    return parts.join(' ');
+  }
+
+  function updateEntryHint(entry, job) {
+    const st = getEffectiveStatus(job);
+    const notRunning = st === 'stopped' || st === 'error';
+    const text = buildOptHintText(
+      job,
+      notRunning,
+      entry.optStart.value,
+      entry.optTimestamp.checked,
+      entry.optPartition.checked
+    );
+    if (text) {
+      entry.optHint.textContent = text;
+      entry.optHint.hidden = false;
+    } else {
+      entry.optHint.textContent = '';
+      entry.optHint.hidden = true;
+    }
+  }
+
+  function createLabeledControl(labelText, control, checkboxFirst) {
+    const label = document.createElement('label');
+    if (checkboxFirst) {
+      label.append(control, document.createTextNode(` ${labelText}`));
+    } else {
+      label.append(document.createTextNode(`${labelText} `), control);
+    }
+    return label;
+  }
+
+  function createRowElements(jobId) {
+    const li = document.createElement('li');
+    li.className = 'job-row';
+
+    const main = document.createElement('div');
+    main.className = 'job-main';
+
+    const titleDiv = document.createElement('div');
+    titleDiv.className = 'job-title';
+
     const nameBtn = document.createElement('button');
     nameBtn.type = 'button';
     nameBtn.className = 'job-name-btn';
-    nameBtn.addEventListener('click', () => {
-      selectJob(jobId);
-    });
+
+    const tagSpan = document.createElement('span');
+    tagSpan.className = 'job-tag';
+    tagSpan.hidden = true;
+
     const topicsDiv = document.createElement('div');
     topicsDiv.className = 'job-topics';
+
     const errorDiv = document.createElement('div');
     errorDiv.className = 'job-error';
     errorDiv.hidden = true;
-    tdName.append(nameBtn, topicsDiv, errorDiv);
 
-    const tdStatus = document.createElement('td');
+    titleDiv.append(nameBtn, tagSpan, topicsDiv, errorDiv);
+
     const badge = document.createElement('span');
     badge.className = 'badge st-stopped';
-    tdStatus.appendChild(badge);
 
-    const tdRate = document.createElement('td');
-    tdRate.className = 'num';
-    tdRate.dataset.label = '건/초';
+    const sparkSpan = document.createElement('span');
+    sparkSpan.className = 'job-spark';
 
-    const tdLag = document.createElement('td');
-    tdLag.className = 'num';
-    tdLag.dataset.label = '밀림';
+    const rateSpan = document.createElement('span');
+    rateSpan.className = 'job-rate';
 
-    const tdActions = document.createElement('td');
-    tdActions.className = 'row-actions';
+    const lagSpan = document.createElement('span');
+    lagSpan.className = 'job-lag';
+
     const actionBtn = document.createElement('button');
     actionBtn.type = 'button';
-    const settingsBtn = document.createElement('button');
-    settingsBtn.type = 'button';
-    settingsBtn.className = 'btn-plain';
-    settingsBtn.textContent = '설정';
-    settingsBtn.addEventListener('click', () => {
-      selectJob(jobId);
-      activateTab('settings', false);
-    });
-    tdActions.append(actionBtn, settingsBtn);
+    actionBtn.className = 'job-action btn-start';
+
+    const gearBtn = document.createElement('button');
+    gearBtn.type = 'button';
+    gearBtn.className = 'job-gear btn-plain';
+    gearBtn.textContent = '⚙';
+    gearBtn.setAttribute('aria-expanded', 'false');
+
+    main.append(titleDiv, badge, sparkSpan, rateSpan, lagSpan, actionBtn, gearBtn);
+
+    const optionsDiv = document.createElement('div');
+    optionsDiv.className = 'job-options';
+    optionsDiv.hidden = true;
+
+    const optLine = document.createElement('div');
+    optLine.className = 'opt-line';
+
+    const optStart = document.createElement('select');
+    optStart.className = 'opt-start';
+    const startChoices = [
+      ['resume', '이어서'],
+      ['latest', '최신부터'],
+      ['earliest', '처음부터'],
+    ];
+    for (const [val, text] of startChoices) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = text;
+      optStart.appendChild(opt);
+    }
+    const startLabel = createLabeledControl('시작 위치', optStart, false);
+
+    const optTimestamp = document.createElement('input');
+    optTimestamp.type = 'checkbox';
+    optTimestamp.className = 'opt-timestamp';
+    const tsLabel = createLabeledControl('원본 시각', optTimestamp, true);
+
+    const optPartition = document.createElement('input');
+    optPartition.type = 'checkbox';
+    optPartition.className = 'opt-partition';
+    const partLabel = createLabeledControl('원본 파티션', optPartition, true);
+
+    const optEditBtn = document.createElement('button');
+    optEditBtn.type = 'button';
+    optEditBtn.className = 'opt-edit btn-plain';
+    optEditBtn.textContent = '이름·토픽 바꾸기';
+
+    const optDeleteBtn = document.createElement('button');
+    optDeleteBtn.type = 'button';
+    optDeleteBtn.className = 'opt-delete btn-plain';
+    optDeleteBtn.textContent = '삭제';
+
+    optLine.append(startLabel, tsLabel, partLabel, optEditBtn, optDeleteBtn);
+
+    const optHint = document.createElement('p');
+    optHint.className = 'opt-hint';
+    optHint.hidden = true;
+
+    const optForm = document.createElement('form');
+    optForm.className = 'opt-form';
+    optForm.hidden = true;
+
+    const optName = document.createElement('input');
+    optName.type = 'text';
+    optName.className = 'opt-name';
+    const nameLabel = createLabeledControl('이름', optName, false);
+
+    const optSource = document.createElement('input');
+    optSource.type = 'text';
+    optSource.className = 'opt-source';
+    const srcLabel = createLabeledControl('보내는 토픽', optSource, false);
+
+    const optTarget = document.createElement('input');
+    optTarget.type = 'text';
+    optTarget.className = 'opt-target';
+    const tgtLabel = createLabeledControl('받는 토픽', optTarget, false);
+
+    const optGroup = document.createElement('input');
+    optGroup.type = 'text';
+    optGroup.className = 'opt-group';
+    const grpLabel = createLabeledControl('그룹', optGroup, false);
+
+    const optSaveBtn = document.createElement('button');
+    optSaveBtn.type = 'submit';
+    optSaveBtn.className = 'btn-primary';
+    optSaveBtn.textContent = '저장';
+
+    const optCancelBtn = document.createElement('button');
+    optCancelBtn.type = 'button';
+    optCancelBtn.className = 'opt-cancel btn-plain';
+    optCancelBtn.textContent = '취소';
+
+    optForm.append(nameLabel, srcLabel, tgtLabel, grpLabel, optSaveBtn, optCancelBtn);
+
+    const optConfirm = document.createElement('div');
+    optConfirm.className = 'opt-confirm';
+    optConfirm.hidden = true;
+
+    const confirmSpan = document.createElement('span');
+    const confirmDeleteBtn = document.createElement('button');
+    confirmDeleteBtn.type = 'button';
+    confirmDeleteBtn.className = 'btn-danger';
+    confirmDeleteBtn.textContent = '삭제';
+
+    const confirmCancelBtn = document.createElement('button');
+    confirmCancelBtn.type = 'button';
+    confirmCancelBtn.className = 'btn-plain';
+    confirmCancelBtn.textContent = '취소';
+
+    optConfirm.append(confirmSpan, confirmDeleteBtn, confirmCancelBtn);
+
+    const optMsg = document.createElement('p');
+    optMsg.className = 'opt-msg';
+    optMsg.setAttribute('role', 'alert');
+
+    optionsDiv.append(optLine, optHint, optForm, optConfirm, optMsg);
+    li.append(main, optionsDiv);
 
     const entry = {
       id: jobId,
-      tr,
+      li,
       nameBtn,
+      tagSpan,
       topicsDiv,
       errorDiv,
       badge,
-      tdRate,
-      tdLag,
+      sparkSpan,
+      rateSpan,
+      lagSpan,
       actionBtn,
-      settingsBtn,
+      gearBtn,
+      optionsDiv,
+      optStart,
+      optTimestamp,
+      optPartition,
+      optEditBtn,
+      optDeleteBtn,
+      optHint,
+      optForm,
+      optName,
+      optSource,
+      optTarget,
+      optGroup,
+      optSaveBtn,
+      optCancelBtn,
+      optConfirm,
+      confirmSpan,
+      confirmDeleteBtn,
+      confirmCancelBtn,
+      optMsg,
       actionMode: null,
       modeChangedAt: 0,
+      editOrigName: '',
+      editWasAutoName: false,
     };
+
+    nameBtn.addEventListener('click', () => {
+      openDetailView(jobId);
+    });
 
     actionBtn.addEventListener('click', () => {
       handleRowActionClick(entry);
     });
 
-    tr.append(tdName, tdStatus, tdRate, tdLag, tdActions);
+    gearBtn.addEventListener('click', () => {
+      const willOpen = entry.optionsDiv.hidden;
+      entry.optionsDiv.hidden = !willOpen;
+      entry.gearBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      if (!willOpen) {
+        entry.optForm.hidden = true;
+        entry.optConfirm.hidden = true;
+        entry.optMsg.textContent = '';
+      }
+    });
+
+    optStart.addEventListener('change', () => {
+      handleQuickOptionChange(entry, 'startFrom', entry.optStart.value).catch(() => {});
+    });
+
+    optTimestamp.addEventListener('change', () => {
+      handleQuickOptionChange(entry, 'preserveTimestamp', entry.optTimestamp.checked).catch(() => {});
+    });
+
+    optPartition.addEventListener('change', () => {
+      handleQuickOptionChange(entry, 'preservePartition', entry.optPartition.checked).catch(() => {});
+    });
+
+    optEditBtn.addEventListener('click', () => {
+      openOptEditForm(entry);
+    });
+
+    optCancelBtn.addEventListener('click', () => {
+      entry.optForm.hidden = true;
+      entry.optMsg.textContent = '';
+    });
+
+    optForm.addEventListener('submit', (e) => {
+      handleSubmitOptEditForm(e, entry).catch(() => {});
+    });
+
+    optDeleteBtn.addEventListener('click', () => {
+      openOptDeleteConfirm(entry);
+    });
+
+    confirmCancelBtn.addEventListener('click', () => {
+      entry.optConfirm.hidden = true;
+    });
+
+    confirmDeleteBtn.addEventListener('click', () => {
+      handleConfirmRowDelete(entry).catch(() => {});
+    });
+
     return entry;
   }
 
+  function updateRowLockState(entry, job) {
+    const locked = !isJobEditable(job);
+    entry.optStart.disabled = locked;
+    entry.optTimestamp.disabled = locked;
+    entry.optPartition.disabled = locked;
+    entry.optEditBtn.disabled = locked;
+    entry.optDeleteBtn.disabled = locked;
+    entry.optName.disabled = locked;
+    entry.optSource.disabled = locked;
+    entry.optTarget.disabled = locked;
+    entry.optGroup.disabled = locked;
+    entry.optSaveBtn.disabled = locked;
+    entry.confirmDeleteBtn.disabled = locked;
+    if (locked && !entry.optConfirm.hidden) {
+      entry.optConfirm.hidden = true;
+    }
+  }
+
   function updateRowElements(entry, job) {
-    const isSelected = !isAddMode && selectedJobId === job.id;
-    entry.tr.classList.toggle('selected', isSelected);
+    const isSelected = selectedJobId === job.id;
+    entry.li.classList.toggle('selected', isSelected);
     if (isSelected) {
       entry.nameBtn.setAttribute('aria-current', 'true');
     } else {
       entry.nameBtn.removeAttribute('aria-current');
     }
 
-    const displayName = job.name || job.id;
+    const displayName = job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
     entry.nameBtn.textContent = displayName;
-    entry.topicsDiv.textContent = `${job.sourceTopic || ''} → ${job.targetTopic || ''}`;
+    entry.gearBtn.setAttribute('aria-label', `${displayName} 옵션`);
+
+    const topicsText = autoJobName(job.sourceTopic, job.targetTopic);
+    entry.topicsDiv.textContent = topicsText;
+    entry.topicsDiv.hidden = displayName === topicsText;
+
+    const startFrom = job.startFrom || 'resume';
+    if (startFrom === 'latest') {
+      entry.tagSpan.textContent = '최신부터';
+      entry.tagSpan.hidden = false;
+    } else if (startFrom === 'earliest') {
+      entry.tagSpan.textContent = '처음부터';
+      entry.tagSpan.hidden = false;
+    } else {
+      entry.tagSpan.textContent = '';
+      entry.tagSpan.hidden = true;
+    }
 
     const effectiveStatus = getEffectiveStatus(job);
     if (shouldShowRowError(job, effectiveStatus)) {
@@ -280,14 +672,20 @@
     entry.badge.className = `badge st-${effectiveStatus}`;
     entry.badge.textContent = STATUS_LABELS[effectiveStatus] || effectiveStatus;
 
-    entry.tdRate.textContent = formatRate(job.ratePerSec || 0);
+    renderSparkline(entry.sparkSpan, job.recentRates);
 
-    if (job.lag === null || job.lag === undefined) {
-      entry.tdLag.textContent = '—';
-    } else if (hasConnectionError(job)) {
-      entry.tdLag.textContent = `최소 ${formatInt(job.lag)}`;
+    if (effectiveStatus === 'stopped') {
+      entry.rateSpan.textContent = '—';
     } else {
-      entry.tdLag.textContent = formatInt(job.lag);
+      entry.rateSpan.textContent = `${formatRate(job.ratePerSec || 0)}/초`;
+    }
+
+    if (job.lag === null || job.lag === undefined || typeof job.lag !== 'number' || !Number.isFinite(job.lag)) {
+      entry.lagSpan.textContent = '';
+    } else if (hasConnectionError(job)) {
+      entry.lagSpan.textContent = `밀림 최소 ${formatInt(job.lag)}`;
+    } else {
+      entry.lagSpan.textContent = `밀림 ${formatInt(job.lag)}`;
     }
 
     let nextMode;
@@ -305,41 +703,54 @@
     entry.actionMode = nextMode;
 
     if (nextMode === 'start') {
-      entry.actionBtn.className = 'btn-start';
+      entry.actionBtn.className = 'job-action btn-start';
       entry.actionBtn.textContent = '시작';
       entry.actionBtn.disabled = false;
       entry.actionBtn.setAttribute('aria-label', `${displayName} 시작`);
     } else if (nextMode === 'stop') {
-      entry.actionBtn.className = 'btn-stop';
+      entry.actionBtn.className = 'job-action btn-stop';
       entry.actionBtn.textContent = '중지';
       entry.actionBtn.disabled = false;
       entry.actionBtn.setAttribute('aria-label', `${displayName} 중지`);
     } else {
-      entry.actionBtn.className = 'btn-plain';
+      entry.actionBtn.className = 'job-action btn-plain';
       entry.actionBtn.textContent = '중지 중';
       entry.actionBtn.disabled = true;
       entry.actionBtn.setAttribute('aria-label', `${displayName} 중지 중`);
     }
+
+    if (!savingJobs.has(job.id)) {
+      const active = document.activeElement;
+      if (active !== entry.optStart) {
+        entry.optStart.value = startFrom;
+      }
+      if (active !== entry.optTimestamp) {
+        entry.optTimestamp.checked = Boolean(job.preserveTimestamp);
+      }
+      if (active !== entry.optPartition) {
+        entry.optPartition.checked = Boolean(job.preservePartition);
+      }
+    }
+
+    updateRowLockState(entry, job);
+    updateEntryHint(entry, job);
   }
 
-  function renderJobsTable() {
-    const tbody = el('jobsBody');
+  function renderJobsList() {
+    const listEl = el('jobsList');
     const emptyEl = el('jobsEmpty');
-    const tableEl = el('jobTable');
-    if (!tbody) return;
+    if (!listEl) return;
 
     if (jobs.length === 0) {
-      tbody.textContent = '';
+      listEl.textContent = '';
       rowMap.clear();
-      if (tableEl) tableEl.hidden = true;
       if (emptyEl) {
-        emptyEl.textContent = "아직 작업이 없습니다. '작업 추가'를 눌러 만드세요.";
+        emptyEl.textContent = '아직 작업이 없습니다. 위에 "보내는 토픽 > 받는 토픽"을 쓰고 Enter를 누르세요.';
         emptyEl.hidden = false;
       }
       return;
     }
 
-    if (tableEl) tableEl.hidden = false;
     if (emptyEl) emptyEl.hidden = true;
 
     const seenIds = new Set();
@@ -351,18 +762,262 @@
         rowMap.set(job.id, entry);
       }
       updateRowElements(entry, job);
-      const currentChild = tbody.children[idx];
-      if (currentChild !== entry.tr) {
-        tbody.insertBefore(entry.tr, currentChild || null);
+      const currentChild = listEl.children[idx];
+      if (currentChild !== entry.li) {
+        listEl.insertBefore(entry.li, currentChild || null);
       }
     });
 
     for (const [id, entry] of rowMap.entries()) {
       if (!seenIds.has(id)) {
-        entry.tr.remove();
+        entry.li.remove();
         rowMap.delete(id);
       }
     }
+  }
+
+  async function handleQuickOptionChange(entry, field, newValue) {
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job) return;
+
+    const prevStart = job.startFrom || 'resume';
+    const prevTs = Boolean(job.preserveTimestamp);
+    const prevPart = Boolean(job.preservePartition);
+
+    if (!isJobEditable(job)) {
+      entry.optStart.value = prevStart;
+      entry.optTimestamp.checked = prevTs;
+      entry.optPartition.checked = prevPart;
+      updateEntryHint(entry, job);
+      return;
+    }
+
+    entry.optMsg.textContent = '';
+    savingJobs.add(job.id);
+    updateRowLockState(entry, job);
+    updateEntryHint(entry, job);
+
+    try {
+      jobsMutationEpoch += 1;
+      const data = await apiRequest(`/api/jobs/${encodeURIComponent(job.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [field]: newValue }),
+      });
+      jobsMutationEpoch += 1;
+      const updated = data && data.job;
+      const idx = jobs.findIndex((j) => j.id === job.id);
+      if (idx >= 0) {
+        if (updated) {
+          jobs[idx] = mergeJobRecord(jobs[idx], updated);
+        } else {
+          jobs[idx] = Object.assign({}, jobs[idx], { [field]: newValue });
+        }
+      }
+      savingJobs.delete(job.id);
+      renderAllState();
+      refreshJobsAfterMutation();
+    } catch (err) {
+      savingJobs.delete(job.id);
+      const cur = jobs.find((j) => j.id === entry.id);
+      if (cur) {
+        entry.optStart.value = cur.startFrom || 'resume';
+        entry.optTimestamp.checked = Boolean(cur.preserveTimestamp);
+        entry.optPartition.checked = Boolean(cur.preservePartition);
+        updateRowLockState(entry, cur);
+        updateEntryHint(entry, cur);
+      }
+      entry.optMsg.textContent = err.message;
+    }
+  }
+
+  function openOptEditForm(entry) {
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job || !isJobEditable(job)) return;
+    entry.optConfirm.hidden = true;
+    entry.optMsg.textContent = '';
+
+    const currentName = job.name ?? '';
+    const autoName = autoJobName(job.sourceTopic, job.targetTopic);
+    entry.editOrigName = currentName;
+    entry.editWasAutoName = currentName === autoName;
+
+    entry.optName.value = currentName;
+    entry.optSource.value = job.sourceTopic ?? '';
+    entry.optTarget.value = job.targetTopic ?? '';
+    entry.optGroup.value = job.groupId ?? '';
+    entry.optForm.hidden = false;
+    entry.optName.focus();
+  }
+
+  async function handleSubmitOptEditForm(e, entry) {
+    e.preventDefault();
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job || !isJobEditable(job)) return;
+
+    entry.optMsg.textContent = '';
+    const typedName = entry.optName.value.trim();
+    const sourceTopic = entry.optSource.value.trim();
+    const targetTopic = entry.optTarget.value.trim();
+    const groupId = entry.optGroup.value.trim();
+
+    let nameToSend = typedName;
+    if (entry.editWasAutoName && typedName === entry.editOrigName.trim()) {
+      nameToSend = '';
+    }
+
+    savingJobs.add(job.id);
+    updateRowLockState(entry, job);
+
+    try {
+      jobsMutationEpoch += 1;
+      const data = await apiRequest(`/api/jobs/${encodeURIComponent(job.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: nameToSend,
+          sourceTopic,
+          targetTopic,
+          groupId,
+        }),
+      });
+      jobsMutationEpoch += 1;
+      const updated = data && data.job;
+      const idx = jobs.findIndex((j) => j.id === job.id);
+      if (idx >= 0 && updated) {
+        jobs[idx] = mergeJobRecord(jobs[idx], updated);
+      }
+      savingJobs.delete(job.id);
+      entry.optForm.hidden = true;
+      renderAllState();
+      showMsg('저장했습니다.', false);
+      refreshJobsAfterMutation();
+    } catch (err) {
+      savingJobs.delete(job.id);
+      const cur = jobs.find((j) => j.id === entry.id);
+      if (cur) updateRowLockState(entry, cur);
+      entry.optMsg.textContent = err.message;
+    }
+  }
+
+  function openOptDeleteConfirm(entry) {
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job || !isJobEditable(job)) return;
+    entry.optForm.hidden = true;
+    entry.optMsg.textContent = '';
+    const displayName = job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
+    entry.confirmSpan.textContent = `'${displayName}' 작업을 삭제할까요? Kafka의 메시지는 지워지지 않습니다.`;
+    entry.optConfirm.hidden = false;
+  }
+
+  async function handleConfirmRowDelete(entry) {
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job || !isJobEditable(job)) return;
+    const targetJobId = job.id;
+
+    entry.optMsg.textContent = '';
+    savingJobs.add(targetJobId);
+    updateRowLockState(entry, job);
+
+    try {
+      jobsMutationEpoch += 1;
+      await apiRequest(`/api/jobs/${encodeURIComponent(targetJobId)}`, {
+        method: 'DELETE',
+      });
+      jobsMutationEpoch += 1;
+      savingJobs.delete(targetJobId);
+      pendingActions.delete(targetJobId);
+      jobs = jobs.filter((j) => j.id !== targetJobId);
+      if (selectedJobId === targetJobId) {
+        exitDetailToList(false);
+      }
+      renderAllState();
+      showMsg('삭제했습니다.', false);
+      refreshJobsAfterMutation();
+    } catch (err) {
+      savingJobs.delete(targetJobId);
+      const cur = jobs.find((j) => j.id === targetJobId);
+      if (cur) updateRowLockState(entry, cur);
+      entry.optMsg.textContent = err.message;
+    }
+  }
+
+  function isClustersNeverSaved() {
+    return !loadedClusters.source && !loadedClusters.target;
+  }
+
+  function normalizeBrokersText(raw) {
+    if (Array.isArray(raw)) {
+      return raw.map((s) => String(s).trim()).filter(Boolean).join(', ');
+    }
+    if (typeof raw === 'string') {
+      return raw.split(',').map((s) => s.trim()).filter(Boolean).join(', ');
+    }
+    return '';
+  }
+
+  function isClusterSideDirty(prefix, cluster) {
+    const brokersVal = normalizeBrokersText(el(`${prefix}-brokers`)?.value || '');
+    const sslVal = Boolean(el(`${prefix}-ssl`)?.checked);
+    const mechVal = el(`${prefix}-sasl-mechanism`)?.value || 'none';
+    const userVal = (el(`${prefix}-sasl-username`)?.value || '').trim();
+    const passVal = el(`${prefix}-sasl-password`)?.value || '';
+
+    const loadedBrokers = normalizeBrokersText(cluster && cluster.brokers);
+    const loadedSsl = Boolean(cluster && cluster.ssl);
+    const sasl = (cluster && cluster.sasl) || {};
+    const loadedMech = sasl.mechanism || 'none';
+    const loadedUser = (sasl.username || '').trim();
+
+    if (brokersVal !== loadedBrokers) return true;
+    if (sslVal !== loadedSsl) return true;
+    if (mechVal !== loadedMech) return true;
+    if (userVal !== loadedUser) return true;
+    if (passVal.length > 0) return true;
+    return false;
+  }
+
+  function isClustersDirty() {
+    if (!clusterLoadReady) return false;
+    return (
+      isClusterSideDirty('src', loadedClusters.source) ||
+      isClusterSideDirty('tgt', loadedClusters.target)
+    );
+  }
+
+  function checkClusterGuardBeforeStart() {
+    if (!clusterLoadReady) {
+      showMsg('저장된 주소를 아직 불러오지 못했습니다. 잠시 뒤 다시 눌러 주세요.', true);
+      return false;
+    }
+    if (isClustersNeverSaved() && !isClustersDirty()) {
+      showMsg('A와 B 주소를 먼저 저장하세요.', true);
+      el('src-brokers')?.focus();
+      return false;
+    }
+    if (isClustersNeverSaved()) {
+      const srcVal = (el('src-brokers')?.value || '').trim();
+      const tgtVal = (el('tgt-brokers')?.value || '').trim();
+      if (!srcVal && !tgtVal && !isClustersDirty()) {
+        showMsg('A와 B 주소를 먼저 저장하세요.', true);
+        el('src-brokers')?.focus();
+        return false;
+      }
+      showMsg('바꾼 주소를 먼저 저장하세요.', true);
+      const saveBtn = el('saveClustersBtn');
+      if (saveBtn && !saveBtn.hidden) {
+        saveBtn.focus();
+      } else {
+        el('src-brokers')?.focus();
+      }
+      return false;
+    }
+    if (isClustersDirty()) {
+      showMsg('바꾼 주소를 먼저 저장하세요.', true);
+      el('saveClustersBtn')?.focus();
+      return false;
+    }
+    return true;
   }
 
   function handleRowActionClick(entry) {
@@ -380,6 +1035,9 @@
     const currentPending = pendingActions.get(job.id);
     if (intendedMode === 'start') {
       if (currentPending && currentPending.mode === 'starting') {
+        return;
+      }
+      if (!checkClusterGuardBeforeStart()) {
         return;
       }
       startJobByUser(job);
@@ -400,7 +1058,7 @@
 
   async function startJobByUser(job) {
     const jobId = job.id;
-    const jobName = job.name || job.id;
+    const jobName = job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
     const mySeq = ++actionSeq;
     pendingActions.set(jobId, { mode: 'starting', seq: mySeq });
     jobsMutationEpoch += 1;
@@ -439,7 +1097,7 @@
 
   async function stopJobByUser(job) {
     const jobId = job.id;
-    const jobName = job.name || job.id;
+    const jobName = job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
     const mySeq = ++actionSeq;
     pendingActions.set(jobId, { mode: 'stopping', seq: mySeq });
     jobsMutationEpoch += 1;
@@ -474,528 +1132,214 @@
     }
   }
 
-  function getSelectedJob() {
-    if (isAddMode || !selectedJobId) return null;
-    return jobs.find((j) => j.id === selectedJobId) || null;
+  // Add job one-line form
+  function parseTopicPair(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    let sep = null;
+    if (text.includes('->')) {
+      sep = '->';
+    } else if (text.includes('→')) {
+      sep = '→';
+    } else if (text.includes('>')) {
+      sep = '>';
+    }
+    if (!sep) return null;
+    const parts = text.split(sep);
+    if (parts.length !== 2) return null;
+    const sourceTopic = parts[0].trim();
+    const targetTopic = parts[1].trim();
+    if (!sourceTopic || !targetTopic) return null;
+    if (
+      sourceTopic.includes('>') || sourceTopic.includes('→') ||
+      targetTopic.includes('>') || targetTopic.includes('→')
+    ) {
+      return null;
+    }
+    return { sourceTopic, targetTopic };
   }
 
-  function updateDetailHeader() {
-    const section = el('jobDetail');
-    const titleEl = el('detailName');
-    const topicsEl = el('detailTopics');
-    if (!section) return;
-
-    if (isAddMode) {
-      section.hidden = false;
-      if (titleEl) titleEl.textContent = '새 작업';
-      if (topicsEl) topicsEl.textContent = '';
-      return;
-    }
-
-    const job = getSelectedJob();
-    if (!job) {
-      section.hidden = true;
-      if (titleEl) titleEl.textContent = '';
-      if (topicsEl) topicsEl.textContent = '';
-      return;
-    }
-
-    section.hidden = false;
-    if (titleEl) titleEl.textContent = job.name || job.id;
-    if (topicsEl) topicsEl.textContent = `${job.sourceTopic || ''} → ${job.targetTopic || ''}`;
-  }
-
-  function updateTabsUI() {
-    TABS.forEach((tab) => {
-      const btn = el(`tab-${tab}`);
-      const panel = el(`panel-${tab}`);
-      const isSelected = activeTab === tab;
-      const isDisabled = isAddMode && tab !== 'settings';
-      if (btn) {
-        btn.disabled = isDisabled;
-        btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
-        btn.tabIndex = isSelected ? 0 : -1;
-      }
-      if (panel) {
-        panel.hidden = !isSelected;
-      }
-    });
-  }
-
-  function activateTab(tab, focusTab) {
-    if (!TABS.includes(tab)) return;
-    if (isAddMode && tab !== 'settings') return;
-    const changed = activeTab !== tab;
-    activeTab = tab;
-    updateTabsUI();
-    if (focusTab) {
-      const btn = el(`tab-${tab}`);
-      if (btn) btn.focus();
-    }
-    if (tab === 'logs' && changed && !isAddMode && selectedJobId) {
-      pollLogsNow();
-    }
-  }
-
-  function handleTabKeydown(e) {
-    const enabledTabs = isAddMode ? ['settings'] : TABS;
-    const idx = enabledTabs.indexOf(activeTab);
-    if (idx === -1) return;
-
-    let nextIdx = null;
-    if (e.key === 'ArrowRight') {
-      nextIdx = (idx + 1) % enabledTabs.length;
-    } else if (e.key === 'ArrowLeft') {
-      nextIdx = (idx - 1 + enabledTabs.length) % enabledTabs.length;
-    } else if (e.key === 'Home') {
-      nextIdx = 0;
-    } else if (e.key === 'End') {
-      nextIdx = enabledTabs.length - 1;
-    }
-
-    if (nextIdx !== null) {
-      e.preventDefault();
-      activateTab(enabledTabs[nextIdx], true);
-    }
-  }
-
-  function hideDeleteConfirm() {
-    const box = el('deleteConfirm');
-    if (box) box.hidden = true;
-  }
-
-  function clearJobFormMsg() {
-    const msg = el('jobFormMsg');
-    if (msg) msg.textContent = '';
-  }
-
-  function fillJobForm(job) {
-    const nameInput = el('job-name');
-    const srcInput = el('job-source-topic');
-    const tgtInput = el('job-target-topic');
-    const grpInput = el('job-group');
-    const startFromInput = el('job-start-from');
-    const tsInput = el('job-preserve-timestamp');
-    const partInput = el('job-preserve-partition');
-    const delBtn = el('deleteJobBtn');
-
-    if (!job) {
-      if (nameInput) nameInput.value = '';
-      if (srcInput) srcInput.value = '';
-      if (tgtInput) tgtInput.value = '';
-      if (grpInput) grpInput.value = '';
-      if (startFromInput) startFromInput.value = 'resume';
-      if (tsInput) tsInput.checked = false;
-      if (partInput) partInput.checked = false;
-      if (delBtn) delBtn.hidden = true;
-    } else {
-      if (nameInput) nameInput.value = job.name ?? '';
-      if (srcInput) srcInput.value = job.sourceTopic ?? '';
-      if (tgtInput) tgtInput.value = job.targetTopic ?? '';
-      if (grpInput) grpInput.value = job.groupId ?? '';
-      if (startFromInput) startFromInput.value = job.startFrom || 'resume';
-      if (tsInput) tsInput.checked = Boolean(job.preserveTimestamp);
-      if (partInput) partInput.checked = Boolean(job.preservePartition);
-      if (delBtn) delBtn.hidden = false;
-    }
-    clearJobFormMsg();
-    hideDeleteConfirm();
-    updateJobFormLockState();
-  }
-
-  function updateJobFormLockState() {
-    const fields = el('jobFields');
-    const note = el('jobLockNote');
-    const delBtn = el('deleteJobBtn');
-    if (!fields) return;
-
-    if (isAddMode) {
-      fields.disabled = jobSaveInFlight;
-      if (note) {
-        note.textContent = '';
-        note.hidden = true;
-      }
-      if (delBtn) delBtn.hidden = true;
-      return;
-    }
-
-    const job = getSelectedJob();
-    const editable = isJobEditable(job);
-    fields.disabled = !editable || jobSaveInFlight || jobDeleteInFlight;
-    if (note) {
-      if (job && !editable) {
-        note.textContent = '실행 중에는 바꿀 수 없습니다. 먼저 중지하세요.';
-        note.hidden = false;
-      } else {
-        note.textContent = '';
-        note.hidden = true;
-      }
-    }
-    if (delBtn) delBtn.hidden = false;
-    if (job && !editable) {
-      hideDeleteConfirm();
-    }
-  }
-
-  function updateClusterLockState() {
-    const fields = el('clusterFields');
-    const note = el('clusterLockNote');
-    if (!fields) return;
-    const locked = hasAnyRunningJob();
-    fields.disabled = locked || clusterSaveInFlight || !clusterLoadReady;
-    if (note) {
-      if (locked) {
-        note.textContent = '실행 중인 작업을 모두 중지해야 바꿀 수 있습니다.';
-        note.hidden = false;
-      } else {
-        note.textContent = '';
-        note.hidden = true;
-      }
-    }
-  }
-
-  function clearLogsPanel() {
-    logsEpoch += 1;
-    logsPollEpoch = null;
-    const tbody = el('msgTableBody');
-    const emptyEl = el('msgEmpty');
-    const tableEl = el('msgTable');
-    const logBox = el('logBox');
-    if (tbody) tbody.textContent = '';
-    if (tableEl) tableEl.hidden = true;
-    if (emptyEl) emptyEl.hidden = false;
-    if (logBox) logBox.textContent = '';
-  }
-
-  function selectJob(jobId, options) {
-    const opts = options || {};
-    const target = jobs.find((j) => j.id === jobId) || null;
-    if (!target) {
-      isAddMode = false;
-      selectedJobId = null;
-      hideDeleteConfirm();
-      clearLogsPanel();
-      setDashboardJob(null);
-      renderAllState();
-      return;
-    }
-
-    const wasAddMode = isAddMode;
-    const prevId = selectedJobId;
-    isAddMode = false;
-    selectedJobId = target.id;
-
-    const selectionChanged = wasAddMode || prevId !== target.id;
-    if (selectionChanged || opts.refillForm) {
-      fillJobForm(target);
-    }
-    if (selectionChanged) {
-      clearLogsPanel();
-      setDashboardJob(target.id);
-      if (activeTab === 'logs') {
-        pollLogsNow();
-      }
-    }
-    if (opts.keepTab) {
-      activeTab = opts.keepTab;
-    }
-    renderAllState();
-  }
-
-  function enterAddJobMode() {
-    if (!isAddMode) {
-      prevSelectedJobId = selectedJobId;
-    }
-    isAddMode = true;
-    selectedJobId = null;
-    activeTab = 'settings';
-    clearLogsPanel();
-    setDashboardJob(null);
-    fillJobForm(null);
-    renderAllState();
-    const nameInput = el('job-name');
-    if (nameInput) nameInput.focus();
-  }
-
-  function handleCancelJobForm() {
-    if (isAddMode) {
-      isAddMode = false;
-      const fallback =
-        (prevSelectedJobId && jobs.find((j) => j.id === prevSelectedJobId)) ||
-        jobs[0] ||
-        null;
-      prevSelectedJobId = null;
-      if (fallback) {
-        activeTab = 'status';
-        selectJob(fallback.id, { refillForm: true });
-      } else {
-        selectedJobId = null;
-        setDashboardJob(null);
-        clearLogsPanel();
-        renderAllState();
-      }
-      return;
-    }
-    const job = getSelectedJob();
-    if (job) {
-      fillJobForm(job);
-    }
-  }
-
-  function readJobFormPayload() {
-    return {
-      name: (el('job-name')?.value || '').trim(),
-      sourceTopic: (el('job-source-topic')?.value || '').trim(),
-      targetTopic: (el('job-target-topic')?.value || '').trim(),
-      groupId: (el('job-group')?.value || '').trim(),
-      startFrom: el('job-start-from')?.value || 'resume',
-      preserveTimestamp: Boolean(el('job-preserve-timestamp')?.checked),
-      preservePartition: Boolean(el('job-preserve-partition')?.checked),
-    };
-  }
-
-  async function handleSaveJobForm(e) {
+  async function handleAddSubmit(e) {
     e.preventDefault();
-    if (jobSaveInFlight || jobDeleteInFlight) return;
+    if (addInFlight) return;
+    const input = el('addInput');
+    const addMsg = el('addMsg');
+    const addBtn = el('addBtn');
+    if (!input) return;
 
-    clearJobFormMsg();
-    const payload = readJobFormPayload();
-    const formMsg = el('jobFormMsg');
-    const wasAdd = isAddMode;
-    const targetJob = wasAdd ? null : getSelectedJob();
-    if (!wasAdd && !targetJob) return;
-    const targetJobId = targetJob ? targetJob.id : null;
-    const targetJobName = targetJob
-      ? (payload.name || targetJob.name || targetJob.id)
-      : (payload.name || '새 작업');
-
-    jobSaveInFlight = true;
-    updateJobFormLockState();
-
-    try {
-      if (wasAdd) {
-        jobsMutationEpoch += 1;
-        const data = await apiRequest('/api/jobs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const created = data && data.job;
-        jobsMutationEpoch += 1;
-        if (created && created.id) {
-          const existingIdx = jobs.findIndex((j) => j.id === created.id);
-          if (existingIdx >= 0) {
-            jobs[existingIdx] = created;
-          } else {
-            jobs.push(created);
-          }
-        }
-        if (isAddMode) {
-          if (created && created.id) {
-            prevSelectedJobId = null;
-            isAddMode = false;
-            selectedJobId = null;
-            activeTab = 'settings';
-            selectJob(created.id, { refillForm: true, keepTab: 'settings' });
-          }
-          showMsg('추가했습니다. 전달하려면 시작을 누르세요.', false);
-        } else {
-          renderAllState();
-          const createdName = (created && (created.name || created.id)) || targetJobName;
-          showMsg(`${createdName}: 추가했습니다. 전달하려면 시작을 누르세요.`, false);
-        }
-        refreshJobsAfterMutation();
-      } else {
-        jobsMutationEpoch += 1;
-        const data = await apiRequest(`/api/jobs/${encodeURIComponent(targetJobId)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const updated = data && data.job;
-        jobsMutationEpoch += 1;
-        if (updated && updated.id) {
-          const idx = jobs.findIndex((j) => j.id === updated.id);
-          if (idx >= 0) jobs[idx] = updated;
-        }
-        const stillOnSameJob = !isAddMode && selectedJobId === targetJobId;
-        if (stillOnSameJob) {
-          if (updated && updated.id) {
-            fillJobForm(updated);
-          }
-          renderAllState();
-          showMsg('저장했습니다.', false);
-        } else {
-          renderAllState();
-          const savedName = (updated && (updated.name || updated.id)) || targetJobName;
-          showMsg(`${savedName}: 저장했습니다.`, false);
-        }
-        refreshJobsAfterMutation();
-      }
-    } catch (err) {
-      if (wasAdd) {
-        if (isAddMode && formMsg) {
-          formMsg.textContent = err.message;
-        } else {
-          showMsg(`${targetJobName}: 추가 실패: ${err.message}`, true);
-        }
-      } else {
-        const stillOnSameJob = !isAddMode && selectedJobId === targetJobId;
-        if (stillOnSameJob && formMsg) {
-          formMsg.textContent = err.message;
-        } else {
-          showMsg(`${targetJobName}: 저장 실패: ${err.message}`, true);
-        }
-      }
-    } finally {
-      jobSaveInFlight = false;
-      updateJobFormLockState();
+    const parsed = parseTopicPair(input.value);
+    if (!parsed) {
+      if (addMsg) addMsg.textContent = '"orders > orders-mirror"처럼 써 주세요.';
+      input.focus();
+      return;
     }
-  }
 
-  function handleOpenDeleteConfirm() {
-    if (isAddMode) return;
-    const job = getSelectedJob();
-    if (!job || !isJobEditable(job)) return;
-    const box = el('deleteConfirm');
-    const textEl = el('deleteConfirmText');
-    const displayName = job.name || job.id;
-    if (textEl) {
-      textEl.textContent = `'${displayName}' 작업을 삭제할까요? Kafka의 메시지는 지워지지 않습니다.`;
-    }
-    if (box) box.hidden = false;
-  }
-
-  async function handleConfirmDelete() {
-    if (jobDeleteInFlight || jobSaveInFlight || isAddMode) return;
-    const job = getSelectedJob();
-    if (!job) return;
-    const targetJobId = job.id;
-    const targetJobName = job.name || job.id;
-
-    const formMsg = el('jobFormMsg');
-    clearJobFormMsg();
-    jobDeleteInFlight = true;
-    updateJobFormLockState();
+    if (addMsg) addMsg.textContent = '';
+    addInFlight = true;
+    if (addBtn) addBtn.disabled = true;
 
     try {
       jobsMutationEpoch += 1;
-      await apiRequest(`/api/jobs/${encodeURIComponent(targetJobId)}`, {
-        method: 'DELETE',
+      const data = await apiRequest('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
       });
       jobsMutationEpoch += 1;
-      pendingActions.delete(targetJobId);
-      jobs = jobs.filter((j) => j.id !== targetJobId);
-      const stillOnDeletedJob = !isAddMode && selectedJobId === targetJobId;
-      if (stillOnDeletedJob) {
-        hideDeleteConfirm();
-        if (jobs.length > 0) {
-          selectJob(jobs[0].id, { refillForm: true });
+      const created = data && data.job;
+      if (created && created.id) {
+        const idx = jobs.findIndex((j) => j.id === created.id);
+        if (idx >= 0) {
+          jobs[idx] = mergeJobRecord(jobs[idx], created);
         } else {
-          selectedJobId = null;
-          clearLogsPanel();
-          setDashboardJob(null);
-          renderAllState();
+          jobs.push(created);
         }
-        showMsg('삭제했습니다.', false);
-      } else {
-        if (prevSelectedJobId === targetJobId) {
-          prevSelectedJobId = null;
-        }
-        renderAllState();
-        showMsg(`${targetJobName}: 삭제했습니다.`, false);
       }
+      input.value = '';
+      renderAllState();
+      input.focus();
+      showMsg('추가했습니다. 시작을 눌러야 전달됩니다.', false);
       refreshJobsAfterMutation();
     } catch (err) {
-      const stillOnSameJob = !isAddMode && selectedJobId === targetJobId;
-      if (stillOnSameJob && formMsg) {
-        formMsg.textContent = err.message;
-      } else {
-        showMsg(`${targetJobName}: 삭제 실패: ${err.message}`, true);
-      }
+      if (addMsg) addMsg.textContent = err.message;
+      input.focus();
     } finally {
-      jobDeleteInFlight = false;
-      updateJobFormLockState();
+      addInFlight = false;
+      if (addBtn) addBtn.disabled = false;
     }
   }
 
-  function renderAllState() {
-    renderJobsTable();
-    updateDetailHeader();
-    updateTabsUI();
-    updateJobFormLockState();
-    updateClusterLockState();
+  // View switching (view-list / view-detail)
+  function isDetailView() {
+    return document.body.classList.contains('view-detail');
   }
 
-  function reconcileSelectionAfterFetch(firstLoad) {
-    if (isAddMode) {
-      setDashboardJob(null);
-      return;
+  function applyViewState() {
+    const detailSection = el('jobDetail');
+    const inDetail = Boolean(selectedJobId && jobs.some((j) => j.id === selectedJobId));
+    if (inDetail) {
+      document.body.classList.remove('view-list');
+      document.body.classList.add('view-detail');
+      if (detailSection) detailSection.hidden = false;
+    } else {
+      document.body.classList.remove('view-detail');
+      document.body.classList.add('view-list');
+      if (detailSection) detailSection.hidden = true;
     }
+  }
 
-    if (jobs.length === 0) {
-      selectedJobId = null;
-      hideDeleteConfirm();
+  function openDetailView(jobId) {
+    const target = jobs.find((j) => j.id === jobId);
+    if (!target) return;
+    const changed = selectedJobId !== target.id;
+    selectedJobId = target.id;
+    applyViewState();
+    if (changed) {
       clearLogsPanel();
-      setDashboardJob(null);
-      return;
-    }
-
-    if (firstLoad && !selectedJobId) {
-      selectJob(jobs[0].id, { refillForm: true });
-      return;
-    }
-
-    const stillExists = selectedJobId && jobs.some((j) => j.id === selectedJobId);
-    if (!stillExists) {
-      selectJob(jobs[0].id, { refillForm: true });
-      return;
-    }
-
-    setDashboardJob(selectedJobId);
-  }
-
-  async function fetchJobs(force) {
-    if (jobsPollInFlight && !force) return;
-    jobsPollInFlight = true;
-    const reqEpoch = jobsMutationEpoch;
-
-    try {
-      const data = await apiRequest('/api/jobs');
-      // Discard stale response if a mutation began after this fetch started.
-      if (reqEpoch !== jobsMutationEpoch) return;
-      setNotice('');
-      const list = Array.isArray(data && data.jobs) ? data.jobs : [];
-      const isFirst = !jobsLoadedOnce;
-      jobsLoadedOnce = true;
-      jobs = list;
-      reconcileSelectionAfterFetch(isFirst);
-      renderAllState();
-    } catch (err) {
-      if (reqEpoch !== jobsMutationEpoch) return;
-      if (err && err.hasServerError) {
-        setNotice(err.message);
-      } else {
-        setNotice('서버와 연결이 끊겼습니다. 아래는 마지막으로 받은 값입니다.');
+      setDashboardJob(target.id);
+      const logsDetails = el('logsDetails');
+      if (logsDetails && logsDetails.open) {
+        pollLogsNow().catch(() => {});
       }
-    } finally {
-      jobsPollInFlight = false;
+    }
+    renderAllState();
+    el('backBtn')?.focus();
+  }
+
+  function exitDetailToList(restoreFocus) {
+    const prevId = selectedJobId;
+    selectedJobId = null;
+    clearLogsPanel();
+    setDashboardJob(null);
+    applyViewState();
+    renderAllState();
+    if (restoreFocus && prevId) {
+      const entry = rowMap.get(prevId);
+      if (entry && entry.nameBtn) {
+        entry.nameBtn.focus();
+      }
     }
   }
 
-  function refreshJobsAfterMutation() {
-    fetchJobs(true).catch(() => {});
+  function handleGlobalKeydown(e) {
+    if (e.key !== 'Escape') return;
+    if (!isDetailView()) return;
+    const active = document.activeElement;
+    if (active) {
+      const tag = active.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || active.isContentEditable) {
+        return;
+      }
+    }
+    e.preventDefault();
+    exitDetailToList(true);
   }
 
-  // Cluster panel
-  function setClusterPanelOpen(open) {
-    const panel = el('clusterPanel');
-    const btn = el('clustersBtn');
-    if (!panel) return;
-    panel.hidden = !open;
-    if (btn) {
-      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  // Cluster bar & auth panel
+  function isClusterFormFocused() {
+    const form = el('clusterForm');
+    const active = document.activeElement;
+    if (!form || !active) return false;
+    if (!form.contains(active)) return false;
+    const tag = active.tagName;
+    return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+  }
+
+  function updateAuthButtonLabel() {
+    const authBtn = el('authBtn');
+    if (!authBtn) return;
+    const srcSsl = Boolean(el('src-ssl')?.checked);
+    const tgtSsl = Boolean(el('tgt-ssl')?.checked);
+    const srcMech = el('src-sasl-mechanism')?.value || 'none';
+    const tgtMech = el('tgt-sasl-mechanism')?.value || 'none';
+    const noAuth = !srcSsl && !tgtSsl && srcMech === 'none' && tgtMech === 'none';
+    authBtn.textContent = noAuth ? '로그인 없음' : '로그인 사용';
+  }
+
+  function updateClusterButtonsAndLock() {
+    const runningLocked = hasAnyRunningJob();
+    const inputsDisabled = runningLocked || clusterSaveInFlight || !clusterLoadReady;
+
+    for (const id of CLUSTER_INPUT_IDS) {
+      const input = el(id);
+      if (input) input.disabled = inputsDisabled;
     }
+
+    const note = el('clusterLockNote');
+    if (note) {
+      note.textContent = '실행 중에는 주소를 바꿀 수 없습니다';
+      note.hidden = !runningLocked;
+    }
+
+    const saveBtn = el('saveClustersBtn');
+    const resetBtn = el('resetClustersBtn');
+    if (!clusterLoadReady) {
+      if (saveBtn) {
+        saveBtn.hidden = true;
+        saveBtn.disabled = true;
+      }
+      if (resetBtn) {
+        resetBtn.hidden = true;
+        resetBtn.disabled = true;
+      }
+      updateAuthButtonLabel();
+      return;
+    }
+
+    const neverSaved = isClustersNeverSaved();
+    const dirty = isClustersDirty();
+
+    if (saveBtn) {
+      const showSave = !runningLocked && (neverSaved || dirty);
+      saveBtn.hidden = !showSave;
+      saveBtn.disabled = inputsDisabled;
+    }
+    if (resetBtn) {
+      const showReset = !runningLocked && !neverSaved && dirty;
+      resetBtn.hidden = !showReset;
+      resetBtn.disabled = inputsDisabled;
+    }
+    updateAuthButtonLabel();
   }
 
   function fillClusterSide(prefix, cluster) {
@@ -1005,9 +1349,7 @@
     const userEl = el(`${prefix}-sasl-username`);
     const passEl = el(`${prefix}-sasl-password`);
 
-    const brokers = cluster && Array.isArray(cluster.brokers)
-      ? cluster.brokers.join(', ')
-      : (cluster && typeof cluster.brokers === 'string' ? cluster.brokers : '');
+    const brokers = cluster ? normalizeBrokersText(cluster.brokers) : '';
     const ssl = Boolean(cluster && cluster.ssl);
     const sasl = (cluster && cluster.sasl) || {};
     const mech = sasl.mechanism || 'none';
@@ -1020,8 +1362,14 @@
     if (userEl) userEl.value = username;
     if (passEl) {
       passEl.value = '';
-      passEl.placeholder = hasPassword ? '저장됨 (변경할 때만 입력)' : '';
+      passEl.placeholder = hasPassword ? '저장됨' : '비밀번호';
     }
+  }
+
+  function fillClustersFromLoaded() {
+    fillClusterSide('src', loadedClusters.source);
+    fillClusterSide('tgt', loadedClusters.target);
+    updateClusterButtonsAndLock();
   }
 
   function readClusterSide(prefix, prevCluster) {
@@ -1045,12 +1393,15 @@
     return out;
   }
 
-  async function loadClusters(autoOpenIfMissing) {
+  async function loadClusters(isRetry) {
+    if (clusterLoadInFlight) return;
+    clusterLoadInFlight = true;
     const myEpoch = ++clusterLoadEpoch;
-    clusterLoadReady = false;
-    updateClusterLockState();
+    if (!isRetry) {
+      clusterLoadReady = false;
+      updateClusterButtonsAndLock();
+    }
     const msgEl = el('clusterFormMsg');
-    if (msgEl) msgEl.textContent = '';
 
     try {
       const data = await apiRequest('/api/clusters');
@@ -1058,36 +1409,44 @@
       const source = (data && data.source) || null;
       const target = (data && data.target) || null;
       loadedClusters = { source, target };
-      fillClusterSide('src', source);
-      fillClusterSide('tgt', target);
-      clusterLoadReady = true;
-      updateClusterLockState();
-      if (autoOpenIfMissing && (!source || !target)) {
-        setClusterPanelOpen(true);
+      if (msgEl) msgEl.textContent = '';
+      if (!isClusterFormFocused() && !isClustersDirty()) {
+        fillClusterSide('src', source);
+        fillClusterSide('tgt', target);
       }
+      clusterLoadReady = true;
+      updateClusterButtonsAndLock();
     } catch (err) {
       if (myEpoch !== clusterLoadEpoch) return;
       clusterLoadReady = false;
-      updateClusterLockState();
+      updateClusterButtonsAndLock();
       if (msgEl) msgEl.textContent = err.message;
+    } finally {
+      clusterLoadInFlight = false;
     }
   }
 
-  function handleToggleClusterPanel() {
-    const panel = el('clusterPanel');
+  function handleToggleAuthPanel() {
+    const panel = el('authPanel');
+    const btn = el('authBtn');
     if (!panel) return;
     const willOpen = panel.hidden;
-    if (willOpen) {
-      setClusterPanelOpen(true);
-      loadClusters(false);
-    } else {
-      setClusterPanelOpen(false);
+    panel.hidden = !willOpen;
+    if (btn) {
+      btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
     }
+  }
+
+  function handleResetClusters() {
+    if (!clusterLoadReady || clusterSaveInFlight) return;
+    const msgEl = el('clusterFormMsg');
+    if (msgEl) msgEl.textContent = '';
+    fillClustersFromLoaded();
   }
 
   async function handleSaveClusters(e) {
     e.preventDefault();
-    if (clusterSaveInFlight || !clusterLoadReady) return;
+    if (clusterSaveInFlight || !clusterLoadReady || hasAnyRunningJob()) return;
     const msgEl = el('clusterFormMsg');
     if (msgEl) msgEl.textContent = '';
 
@@ -1097,7 +1456,7 @@
     };
 
     clusterSaveInFlight = true;
-    updateClusterLockState();
+    updateClusterButtonsAndLock();
 
     try {
       const data = await apiRequest('/api/clusters', {
@@ -1107,25 +1466,34 @@
       });
       const source = (data && data.source) || null;
       const target = (data && data.target) || null;
-      if (source || target) {
-        clusterLoadEpoch += 1;
-        loadedClusters = { source, target };
-        fillClusterSide('src', source);
-        fillClusterSide('tgt', target);
-        clusterLoadReady = true;
-      } else {
-        await loadClusters(false);
-      }
-      showMsg('연결 설정을 저장했습니다.', false);
+      clusterLoadEpoch += 1;
+      loadedClusters = { source, target };
+      fillClusterSide('src', source);
+      fillClusterSide('tgt', target);
+      clusterLoadReady = true;
+      showMsg('주소를 저장했습니다.', false);
     } catch (err) {
       if (msgEl) msgEl.textContent = err.message;
     } finally {
       clusterSaveInFlight = false;
-      updateClusterLockState();
+      updateClusterButtonsAndLock();
     }
   }
 
-  // Logs & messages panel
+  // Logs & messages
+  function clearLogsPanel() {
+    logsEpoch += 1;
+    logsPollEpoch = null;
+    const tbody = el('msgTableBody');
+    const emptyEl = el('msgEmpty');
+    const tableEl = el('msgTable');
+    const logBox = el('logBox');
+    if (tbody) tbody.textContent = '';
+    if (tableEl) tableEl.hidden = true;
+    if (emptyEl) emptyEl.hidden = false;
+    if (logBox) logBox.textContent = '';
+  }
+
   function renderMessages(messages) {
     const tbody = el('msgTableBody');
     const tableEl = el('msgTable');
@@ -1142,7 +1510,6 @@
     if (tableEl) tableEl.hidden = false;
     if (emptyEl) emptyEl.hidden = true;
 
-    // Show newest first.
     const ordered = messages.slice().reverse();
     for (const m of ordered) {
       const tr = document.createElement('tr');
@@ -1194,7 +1561,10 @@
   }
 
   async function pollLogsNow() {
-    if (activeTab !== 'logs' || isAddMode || !selectedJobId) return;
+    const logsDetails = el('logsDetails');
+    if (!isDetailView() || !selectedJobId || !logsDetails || !logsDetails.open) {
+      return;
+    }
     if (logsPollEpoch === logsEpoch) return;
 
     const targetJobId = selectedJobId;
@@ -1207,13 +1577,13 @@
         apiRequest(`/api/jobs/${enc}/messages`),
         apiRequest(`/api/jobs/${enc}/logs`),
       ]);
-      if (myEpoch !== logsEpoch || selectedJobId !== targetJobId || isAddMode) {
+      if (myEpoch !== logsEpoch || selectedJobId !== targetJobId || !isDetailView()) {
         return;
       }
       renderMessages(msgRes && msgRes.messages);
       renderLogs(logRes && logRes.logs);
     } catch (_err) {
-      // Ignore transient log polling failures; main status notice handles connectivity.
+      // Main status notice handles connectivity errors.
     } finally {
       if (logsPollEpoch === myEpoch) {
         logsPollEpoch = null;
@@ -1221,37 +1591,110 @@
     }
   }
 
+  function renderAllState() {
+    renderSummary();
+    renderJobsList();
+    applyViewState();
+    updateClusterButtonsAndLock();
+  }
+
+  function reconcileSelectionAfterFetch() {
+    if (!selectedJobId) {
+      setDashboardJob(null);
+      return;
+    }
+    const stillExists = jobs.some((j) => j.id === selectedJobId);
+    if (!stillExists) {
+      selectedJobId = null;
+      clearLogsPanel();
+      setDashboardJob(null);
+      applyViewState();
+      return;
+    }
+    setDashboardJob(selectedJobId);
+  }
+
+  async function fetchJobs(force) {
+    if (jobsPollInFlight && !force) return;
+    jobsPollInFlight = true;
+    const reqEpoch = jobsMutationEpoch;
+
+    try {
+      const data = await apiRequest('/api/jobs');
+      if (reqEpoch !== jobsMutationEpoch) return;
+      setNotice('');
+      if (!clusterLoadReady && !clusterLoadInFlight) {
+        loadClusters(true).catch(() => {});
+      }
+      const list = Array.isArray(data && data.jobs) ? data.jobs : [];
+      jobs = list;
+      reconcileSelectionAfterFetch();
+      renderAllState();
+    } catch (err) {
+      if (reqEpoch !== jobsMutationEpoch) return;
+      if (err && err.hasServerError) {
+        setNotice(err.message);
+      } else {
+        setNotice('서버와 연결이 끊겼습니다. 아래는 마지막으로 받은 값입니다.');
+      }
+    } finally {
+      jobsPollInFlight = false;
+    }
+  }
+
+  function refreshJobsAfterMutation() {
+    fetchJobs(true).catch(() => {});
+  }
+
   function bindEvents() {
-    el('clustersBtn')?.addEventListener('click', handleToggleClusterPanel);
-    el('closeClustersBtn')?.addEventListener('click', () => setClusterPanelOpen(false));
+    el('authBtn')?.addEventListener('click', handleToggleAuthPanel);
+    el('resetClustersBtn')?.addEventListener('click', handleResetClusters);
     el('clusterForm')?.addEventListener('submit', (e) => {
       handleSaveClusters(e).catch(() => {});
     });
 
-    el('addJobBtn')?.addEventListener('click', enterAddJobMode);
+    for (const id of CLUSTER_INPUT_IDS) {
+      const input = el(id);
+      if (!input) continue;
+      const evt = input.tagName === 'SELECT' || input.type === 'checkbox' ? 'change' : 'input';
+      input.addEventListener(evt, () => {
+        const msgEl = el('clusterFormMsg');
+        if (msgEl) msgEl.textContent = '';
+        updateClusterButtonsAndLock();
+      });
+    }
 
-    TABS.forEach((tab) => {
-      const btn = el(`tab-${tab}`);
-      if (!btn) return;
-      btn.addEventListener('click', () => activateTab(tab, false));
-      btn.addEventListener('keydown', handleTabKeydown);
+    el('addForm')?.addEventListener('submit', (e) => {
+      handleAddSubmit(e).catch(() => {});
+    });
+    el('addInput')?.addEventListener('input', () => {
+      const addMsg = el('addMsg');
+      if (addMsg) addMsg.textContent = '';
     });
 
-    el('jobForm')?.addEventListener('submit', (e) => {
-      handleSaveJobForm(e).catch(() => {});
+    el('backBtn')?.addEventListener('click', () => {
+      exitDetailToList(true);
     });
-    el('cancelJobBtn')?.addEventListener('click', handleCancelJobForm);
-    el('deleteJobBtn')?.addEventListener('click', handleOpenDeleteConfirm);
-    el('confirmDeleteBtn')?.addEventListener('click', () => {
-      handleConfirmDelete().catch(() => {});
+
+    el('logsDetails')?.addEventListener('toggle', () => {
+      const logsDetails = el('logsDetails');
+      if (logsDetails && logsDetails.open) {
+        pollLogsNow().catch(() => {});
+      }
     });
-    el('cancelDeleteBtn')?.addEventListener('click', hideDeleteConfirm);
+
+    document.addEventListener('keydown', handleGlobalKeydown);
   }
 
   function init() {
+    document.body.classList.remove('view-detail');
+    document.body.classList.add('view-list');
+    setDashboardJob(null);
+    updateAuthButtonLabel();
+    updateClusterButtonsAndLock();
     bindEvents();
-    updateTabsUI();
-    loadClusters(true).catch(() => {});
+
+    loadClusters(false).catch(() => {});
     fetchJobs(false).catch(() => {});
 
     setInterval(() => {
