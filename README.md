@@ -33,7 +33,8 @@ npm start
 | `PORT` | `3000` | 웹 UI 포트 |
 | `HOST` | `127.0.0.1` | 바인딩 주소. 기본은 로컬에서만 접속 가능. 다른 PC에서 접속하려면 `0.0.0.0` (이 경우 아래 인증 설정 필수) |
 | `BRIDGE_USERNAME` / `BRIDGE_PASSWORD` | (없음) | 둘 다 설정하면 웹 UI/API 전체에 HTTP Basic 인증 적용 |
-| `BRIDGE_AUTO_START` | (없음) | `true`면 서버 기동 시 저장된 `config.json`으로 브릿지를 자동 시작 (pm2/systemd 재시작 후에도 자동 복구) |
+| `BRIDGE_AUTO_START` | (없음) | `true`면 자동 시작이 켜진 작업(옛 설정에서 옮겨 온 작업)만 시작. 기본은 꺼짐 |
+| `BRIDGE_CONFIG` | `./config.json` | 설정 파일 경로 |
 
 ```bash
 HOST=0.0.0.0 BRIDGE_USERNAME=admin BRIDGE_PASSWORD='강한비밀번호' BRIDGE_AUTO_START=true npm start
@@ -72,13 +73,30 @@ npm run test:coverage # 커버리지 리포트 포함 (임계값 미달 시 실�
 
 | Method | Path | 설명 |
 |---|---|---|
-| GET | `/api/config` | 저장된 설정 조회 |
-| POST | `/api/config` | 설정 저장 (source/target 필수) |
-| POST | `/api/start` | 브릿지 시작 |
-| POST | `/api/stop` | 브릿지 중지 |
-| GET | `/api/status` | 상태 및 통계 조회 |
-| GET | `/api/logs` | 최근 로그 조회 |
-| GET | `/api/messages` | 최근 처리 메시지(최대 20건) 조회 |
+| GET | `/api/clusters` | 저장된 클러스터(source/target) 설정 조회 (비밀번호 마스킹) |
+| PUT | `/api/clusters` | 클러스터 설정 저장 |
+| GET | `/api/jobs` | 작업 목록 조회 |
+| POST | `/api/jobs` | 작업 생성 (201) |
+| PUT | `/api/jobs/:id` | 작업 수정 |
+| DELETE | `/api/jobs/:id` | 작업 삭제 |
+| POST | `/api/jobs/:id/start` | 작업 시작 |
+| POST | `/api/jobs/:id/stop` | 작업 중지 |
+| GET | `/api/jobs/:id/metrics` | 작업 메트릭 조회 |
+| GET | `/api/jobs/:id/messages` | 작업 최근 처리 메시지 조회 |
+| GET | `/api/jobs/:id/logs` | 작업 최근 로그 조회 |
+| GET | `/api/config` | 저장된 설정 조회 (지금 화면용, 새 화면이 나오면 없어짐) |
+| POST | `/api/config` | 설정 저장 (지금 화면용, 새 화면이 나오면 없어짐) |
+| POST | `/api/start` | 첫 번째 작업 시작 (지금 화면용, 새 화면이 나오면 없어짐) |
+| POST | `/api/stop` | 첫 번째 작업 중지 (지금 화면용, 새 화면이 나오면 없어짐) |
+| GET | `/api/status` | 상태 및 통계 조회 (지금 화면용, 새 화면이 나오면 없어짐) |
+| GET | `/api/logs` | 최근 로그 조회 (지금 화면용, 새 화면이 나오면 없어짐) |
+| GET | `/api/messages` | 최근 처리 메시지 조회 (지금 화면용, 새 화면이 나오면 없어짐) |
+
+### 작업 설정 항목 및 규칙
+
+- 항목: `name`, `sourceTopic`, `targetTopic`, `groupId`, `startFrom`(`resume` / `latest` / `earliest`), `preserveTimestamp`, `preservePartition`, `autoStart`
+- 규칙: 그룹 ID(`groupId`)는 작업 간 중복할 수 없습니다. 실행 중인 작업은 수정하거나 삭제할 수 없습니다.
+- 옛 `config.json`(v1)은 처음 저장할 때 v2 형식으로 자동 변환되며 원본 백업(`config.v1-backup*.json`)이 남습니다.
 
 ## 부하 테스트용 스크립트
 

@@ -21,7 +21,9 @@
     "collectCoverageFrom": [
       "bridge.js",
       "app.js",
-      "metrics.js"
+      "metrics.js",
+      "jobStore.js",
+      "jobManager.js"
     ],
     "coverageThreshold": {
       "global": {

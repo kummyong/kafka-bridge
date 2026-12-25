@@ -1,4 +1,6 @@
 node_modules/
 config.json
+config.v1-backup*.json
+config.json.tmp
 *.log
 coverage/
