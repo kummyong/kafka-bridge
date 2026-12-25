@@ -713,6 +713,73 @@ describe('KafkaBridge lifecycle and safety', () => {
       await bridge.stop();
     });
 
+    test('keeps the deleted-message warning and rate limit when a saved position is retried', async () => {
+      const lines = [];
+      bridge.on('log', (line) => lines.push(line));
+      let saved = '10';
+      const orig = Kafka.prototype.admin;
+      jest.spyOn(Kafka.prototype, 'admin').mockImplementation(function () {
+        const admin = orig.call(this);
+        admin.fetchTopicOffsets.mockResolvedValue([{ partition: 0, offset: '5500', high: '5500', low: '50' }]);
+        admin.fetchOffsets.mockImplementation(async () => [
+          { topic: 'orders', partitions: [{ partition: 0, offset: saved }] },
+        ]);
+        return admin;
+      });
+      commitGroupOffsets.mockImplementationOnce(async (_kafka, { partitions }) => {
+        saved = partitions[0].offset;
+        throw moving({ commitState: 'saved' });
+      });
+
+      await bridge.start(baseConfig, { startFrom: 'resume', catchUpLimit: 1000 });
+
+      expect(commitGroupOffsets.mock.calls[1][1].partitions).toEqual([{ partition: 0, offset: '50' }]);
+      expect(lines.some((line) => line.includes('40 message(s) after the committed offsets'))).toBe(true);
+      expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 1000 });
+      await bridge.stop();
+    });
+
+    test('moves the first latest position up when it was deleted between attempts', async () => {
+      const ranges = [['0', '100'], ['110', '150']];
+      const orig = Kafka.prototype.admin;
+      jest.spyOn(Kafka.prototype, 'admin').mockImplementation(function () {
+        const admin = orig.call(this);
+        const [low, high] = ranges.shift();
+        admin.fetchTopicOffsets.mockResolvedValue([{ partition: 0, offset: high, high, low }]);
+        return admin;
+      });
+      commitGroupOffsets.mockRejectedValueOnce(moving());
+
+      await bridge.start(baseConfig, { startFrom: 'latest' });
+
+      expect(commitGroupOffsets.mock.calls[1][1].partitions).toEqual([{ partition: 0, offset: '110' }]);
+      expect(bridge.getMetrics().lag).toBe(40);
+      await bridge.stop();
+    });
+
+    test('warns when stopped while closing the admin after an unconfirmed commit', async () => {
+      const lines = [];
+      bridge.on('log', (line) => lines.push(line));
+      let stopPromise;
+      commitGroupOffsets.mockImplementationOnce(async (_kafka, { admin }) => {
+        admin.disconnect.mockImplementationOnce(() => {
+          setImmediate(() => {
+            stopPromise = bridge.stop();
+          });
+          return new Promise(() => {});
+        });
+        throw moving({ commitState: 'unknown' });
+      });
+
+      await bridge.start(baseConfig, { startFrom: 'latest' });
+      await stopPromise;
+
+      const warnings = lines.filter((line) => line.includes('WARNING'));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('may or may not have been moved');
+      expect(bridge.getStatus().lastError).toBeNull();
+    });
+
     test('warns when a later attempt fails after an unconfirmed commit', async () => {
       const lines = [];
       bridge.on('log', (line) => lines.push(line));
@@ -737,6 +804,79 @@ describe('KafkaBridge lifecycle and safety', () => {
 
       expect(lines.filter((line) => line.includes('WARNING'))).toHaveLength(0);
       await bridge.stop();
+    });
+  });
+
+  describe('when start ends after the start position was saved', () => {
+    let lines;
+    const warnings = () => lines.filter((line) => line.includes('WARNING'));
+    const onConnect = (connect) => {
+      const orig = Kafka.prototype.consumer;
+      jest.spyOn(Kafka.prototype, 'consumer').mockImplementationOnce(function (opts) {
+        const consumer = orig.call(this, opts);
+        consumer.connect.mockImplementationOnce(connect);
+        return consumer;
+      });
+    };
+
+    beforeEach(() => {
+      lines = [];
+      bridge.on('log', (line) => lines.push(line));
+    });
+
+    test.each([
+      ['latest', '-1', 1],
+      ['resume', '-1', 1],
+      ['resume', '5', 0],
+    ])('%s with committed offset %s logs %i warning(s) if the consumer cannot connect', async (startFrom, offset, count) => {
+      const orig = Kafka.prototype.admin;
+      jest.spyOn(Kafka.prototype, 'admin').mockImplementation(function () {
+        const admin = orig.call(this);
+        admin.fetchTopicOffsets.mockResolvedValue([{ partition: 0, offset: '10', high: '10', low: '0' }]);
+        admin.fetchOffsets.mockResolvedValue([{ topic: 'orders', partitions: [{ partition: 0, offset }] }]);
+        return admin;
+      });
+      onConnect(async () => {
+        throw new Error('connect failed');
+      });
+
+      await expect(bridge.start(baseConfig, { startFrom })).rejects.toThrow('connect failed');
+
+      expect(warnings()).toHaveLength(count);
+      if (count) expect(warnings()[0]).toContain('was already moved');
+      expect(bridge.getStatus().lastError).toBe('connect failed');
+    });
+
+    test('warns when stopped while the consumer connects', async () => {
+      let stopPromise;
+      onConnect(async () => {
+        stopPromise = bridge.stop();
+      });
+
+      await bridge.start(baseConfig, { startFrom: 'latest' });
+      await stopPromise;
+
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('was already moved');
+      expect(bridge.getStatus().lastError).toBeNull();
+    });
+
+    test('warns when stopped right after the commit', async () => {
+      let stopPromise;
+      commitGroupOffsets.mockImplementationOnce(async () => {
+        stopPromise = bridge.stop();
+      });
+
+      await bridge.start(baseConfig, { startFrom: 'latest' });
+      await stopPromise;
+
+      expect(warnings()).toHaveLength(1);
+    });
+
+    test('does not warn once the bridge is running', async () => {
+      await bridge.start(baseConfig, { startFrom: 'latest' });
+      await bridge.stop();
+      expect(warnings()).toHaveLength(0);
     });
   });
 
