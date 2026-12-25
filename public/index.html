@@ -221,10 +221,50 @@
 
   #summary {
     display: flex;
-    align-items: baseline;
-    gap: 28px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 28px;
     padding: 12px 0;
     border-bottom: 1px solid var(--border);
+  }
+  .bulk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    max-width: 100%;
+  }
+
+  .btn-outline-start,
+  .btn-outline-stop {
+    background: #ffffff;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.2;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-outline-start {
+    color: #15803d;
+    border: 1px solid #15803d;
+  }
+  .btn-outline-start:hover:not(:disabled) {
+    background: #f0fdf4;
+  }
+  .btn-outline-stop {
+    color: #b91c1c;
+    border: 1px solid #b91c1c;
+  }
+  .btn-outline-stop:hover:not(:disabled) {
+    background: #fef2f2;
+  }
+  .btn-outline-start:disabled,
+  .btn-outline-stop:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
   .sum-item {
     display: flex;
@@ -361,6 +401,18 @@
     border-radius: 6px;
     font-size: 13px;
     color: #854d0e;
+  }
+  #startAllConfirm {
+    margin: 10px 0;
+  }
+
+  #startAllConfirmText {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    line-height: 1.45;
   }
   .job-error {
     font-size: 12px;
@@ -666,6 +718,8 @@
 
   @media (max-width: 480px) {
     #src-brokers, #tgt-brokers { width: 130px; }
+    #summary { gap: 12px 18px; }
+    .bulk-actions { margin-left: 0; width: 100%; }
     .sum-val { font-size: 18px; }
     .metric-val { font-size: 17px; }
     .metric-unit { display: none; }
@@ -743,6 +797,16 @@
         <span id="sum-lag" class="sum-val">0</span>
         <span class="sum-lbl">밀림</span>
       </div>
+      <div id="bulkActions" class="bulk-actions" hidden>
+        <button id="startAllBtn" class="btn-outline-start" type="button">전체 시작</button>
+        <button id="stopAllBtn" class="btn-outline-stop" type="button">전체 중단</button>
+      </div>
+    </div>
+
+    <div id="startAllConfirm" class="job-start-confirm list-only" role="group" aria-label="전체 시작 확인" hidden>
+      <div id="startAllConfirmText"></div>
+      <button id="startAllOkBtn" class="btn-primary" type="button">전체 시작</button>
+      <button id="startAllCancelBtn" class="btn-plain" type="button">취소</button>
     </div>
 
     <form id="addForm" class="list-only">

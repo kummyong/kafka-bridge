@@ -236,7 +236,7 @@ async function refreshJobs() {
 setInterval(refreshJobs, 3000); // 3초마다 반복
 ```
 
-사용자가 작업의 **시작** 버튼을 누를 때만 `POST /api/jobs/:id/start`를 부른다. 화면을 열거나 조회·저장·작업 추가만 해서는 절대 시작하지 않는다.
+사용자가 작업의 **시작** 또는 **전체 시작** 확인 버튼을 누를 때만 `POST /api/jobs/:id/start`를 부른다. 화면을 열거나 조회·저장·작업 추가만 해서는 절대 시작하지 않는다. **전체 중단**은 확인 없이 진행 중인 전체 시작을 취소하고 실행 중·시작 중인 작업에 `POST /api/jobs/:id/stop`을 보낸다.
 
 ### 3.8 `__mocks__/kafkajs.js` + `test/*.test.js` — 테스트
 

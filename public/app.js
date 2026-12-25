@@ -80,6 +80,8 @@
   const rowMap = new Map();
 
   let addInFlight = false;
+  let bulkStartRun = null;
+  let pendingStartAll = null;
   let jobsPollInFlight = false;
   let jobsMutationEpoch = 0;
   let logsPollEpoch = null;
@@ -1189,9 +1191,262 @@
     return null;
   }
 
-  async function startJobByUser(job) {
+  function getJobDisplayName(job) {
+    return job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
+  }
+
+  function isStartAllTarget(job) {
+    const st = getEffectiveStatus(job);
+    return st === 'stopped' || st === 'error';
+  }
+
+  function isStopAllTarget(job) {
+    const st = getEffectiveStatus(job);
+    return st === 'starting' || st === 'running';
+  }
+
+  function snapshotStartAll() {
+    const targets = [];
+    let activeCount = 0;
+    for (const j of jobs) {
+      if (isStartAllTarget(j)) {
+        targets.push({
+          id: j.id,
+          name: getJobDisplayName(j),
+          startFrom: j.startFrom || 'resume',
+          catchUpLimit: getJobCatchUpLimit(j),
+        });
+      } else if (isStopAllTarget(j)) {
+        activeCount += 1;
+      }
+    }
+    return { targets, activeCount };
+  }
+
+  function isSameStartAllSnapshot(prev, next) {
+    if (!prev || !next) return false;
+    if (prev.activeCount !== next.activeCount) return false;
+    if (prev.targets.length !== next.targets.length) return false;
+    for (let i = 0; i < prev.targets.length; i += 1) {
+      const a = prev.targets[i];
+      const b = next.targets[i];
+      if (
+        a.id !== b.id ||
+        a.name !== b.name ||
+        a.startFrom !== b.startFrom ||
+        a.catchUpLimit !== b.catchUpLimit
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function updateBulkButtons() {
+    const box = el('bulkActions');
+    const startBtn = el('startAllBtn');
+    const stopBtn = el('stopAllBtn');
+    if (!box || !startBtn || !stopBtn) return;
+    if (jobs.length === 0) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    let startCount = 0;
+    let stopCount = 0;
+    for (const j of jobs) {
+      if (isStartAllTarget(j)) startCount += 1;
+      if (isStopAllTarget(j)) stopCount += 1;
+    }
+    startBtn.disabled = startCount === 0 || bulkStartRun !== null;
+    stopBtn.disabled = stopCount === 0 && bulkStartRun === null;
+  }
+
+  function renderStartAllConfirm(snapshot) {
+    pendingStartAll = snapshot;
+    const box = el('startAllConfirm');
+    const textEl = el('startAllConfirmText');
+    const okBtn = el('startAllOkBtn');
+    if (!box || !textEl || !okBtn) return;
+    textEl.textContent = '';
+
+    const appendLine = (text) => {
+      const div = document.createElement('div');
+      div.textContent = text;
+      textEl.appendChild(div);
+    };
+
+    let firstLine = `멈췄거나 오류가 난 작업 ${snapshot.targets.length}개를 모두 시작합니다.`;
+    if (snapshot.activeCount > 0) {
+      firstLine += ` 이미 켜진 ${snapshot.activeCount}개는 그대로 둡니다.`;
+    }
+    appendLine(firstLine);
+
+    const resume = snapshot.targets.filter((t) => t.startFrom === 'resume');
+    if (resume.length > 0) {
+      const desc = resume.map((t) => t.name).join(', ');
+      appendLine(`이어서 ${resume.length}개: ${desc} — 멈춘 곳부터 보냅니다. 처음 켜는 작업은 지금부터 들어오는 메시지만 보냅니다.`);
+    }
+
+    const earliest = snapshot.targets.filter((t) => t.startFrom === 'earliest');
+    if (earliest.length > 0) {
+      const desc = earliest
+        .map((t) => (t.catchUpLimit === 0 ? `${t.name} (속도 제한 없음)` : `${t.name} (초당 ${formatInt(t.catchUpLimit)}건 제한)`))
+        .join(', ');
+      appendLine(`처음부터 ${earliest.length}개: ${desc} — A에 쌓인 메시지를 모두 다시 보냅니다.`);
+    }
+
+    const latest = snapshot.targets.filter((t) => t.startFrom === 'latest');
+    if (latest.length > 0) {
+      const desc = latest.map((t) => t.name).join(', ');
+      appendLine(`최신부터 ${latest.length}개: ${desc} — 멈춘 동안 들어온 메시지는 건너뜁니다.`);
+    }
+
+    okBtn.textContent = `${snapshot.targets.length}개 전체 시작`;
+    box.hidden = false;
+  }
+
+  function closeStartAllConfirm() {
+    pendingStartAll = null;
+    const box = el('startAllConfirm');
+    if (box) box.hidden = true;
+  }
+
+  function handleStartAllClick() {
+    if (bulkStartRun) return;
+    if (savingJobs.size > 0) {
+      showMsg('저장이 끝난 뒤 다시 눌러 주세요.', true);
+      return;
+    }
+    if (!checkClusterGuardBeforeStart()) {
+      return;
+    }
+    const snapshot = snapshotStartAll();
+    if (snapshot.targets.length === 0) return;
+    renderStartAllConfirm(snapshot);
+    el('startAllCancelBtn')?.focus();
+  }
+
+  async function handleStartAllConfirmOk() {
+    if (bulkStartRun) return;
+    if (!pendingStartAll) {
+      closeStartAllConfirm();
+      return;
+    }
+    if (savingJobs.size > 0) {
+      showMsg('저장이 끝난 뒤 다시 눌러 주세요.', true);
+      return;
+    }
+    if (!checkClusterGuardBeforeStart()) {
+      return;
+    }
+    const current = snapshotStartAll();
+    if (!isSameStartAllSnapshot(pendingStartAll, current)) {
+      if (current.targets.length === 0) {
+        closeStartAllConfirm();
+      } else {
+        renderStartAllConfirm(current);
+      }
+      showMsg('작업 상태가 바뀌었습니다. 다시 확인해 주세요.', true);
+      return;
+    }
+
+    const targets = current.targets;
+    closeStartAllConfirm();
+    const run = { cancelled: false };
+    bulkStartRun = run;
+    const startBtn = el('startAllBtn');
+    let started = 0;
+    let skipped = 0;
+    const failed = [];
+
+    try {
+      renderAllState();
+      for (let i = 0; i < targets.length; i += 1) {
+        if (run.cancelled) break;
+        if (startBtn) {
+          startBtn.textContent = `전체 시작 중 ${i + 1}/${targets.length}`;
+        }
+        const item = targets[i];
+        const job = jobs.find((j) => j.id === item.id);
+        if (
+          !job ||
+          !isStartAllTarget(job) ||
+          (job.startFrom || 'resume') !== item.startFrom ||
+          getJobCatchUpLimit(job) !== item.catchUpLimit ||
+          savingJobs.has(item.id)
+        ) {
+          skipped += 1;
+          continue;
+        }
+        const result = await startJobByUser(job, { quiet: true });
+        if (run.cancelled) break;
+        if (result === 'running') {
+          started += 1;
+        } else if (result === 'failed') {
+          failed.push(item.name);
+        } else {
+          skipped += 1;
+        }
+      }
+    } finally {
+      if (bulkStartRun === run) {
+        bulkStartRun = null;
+      }
+      if (startBtn) {
+        startBtn.textContent = '전체 시작';
+      }
+      renderAllState();
+    }
+
+    if (run.cancelled) return;
+    if (failed.length > 0) {
+      let msg = `전체 시작: ${started}개 시작, ${failed.length}개 실패 (${failed.join(', ')})`;
+      if (skipped > 0) msg += `, ${skipped}개 건너뜀`;
+      showMsg(msg, true);
+    } else if (skipped > 0) {
+      showMsg(`전체 시작: ${started}개 시작, ${skipped}개 건너뜀`, false);
+    } else {
+      showMsg(`전체 시작: ${started}개를 시작했습니다.`, false);
+    }
+  }
+
+  async function handleStopAllClick() {
+    closeStartAllConfirm();
+    let cancelledStart = false;
+    if (bulkStartRun && !bulkStartRun.cancelled) {
+      bulkStartRun.cancelled = true;
+      cancelledStart = true;
+    }
+    const targets = jobs.filter((j) => isStopAllTarget(j));
+    if (targets.length === 0) {
+      renderAllState();
+      if (cancelledStart) {
+        showMsg('남은 전체 시작을 취소했습니다.', false);
+      }
+      return;
+    }
+    const names = targets.map((j) => getJobDisplayName(j));
+    const results = await Promise.all(targets.map((j) => stopJobByUser(j, { quiet: true })));
+    let stopped = 0;
+    const failed = [];
+    for (let i = 0; i < results.length; i += 1) {
+      if (results[i] === 'stopped') {
+        stopped += 1;
+      } else if (results[i] === 'failed') {
+        failed.push(names[i]);
+      }
+    }
+    if (failed.length > 0) {
+      showMsg(`전체 중단: ${stopped}개 멈춤, ${failed.length}개 실패 (${failed.join(', ')}) — 작업 줄에서 다시 중지하세요.`, true);
+    } else {
+      showMsg(`전체 중단: ${stopped}개를 멈췄습니다.`, false);
+    }
+  }
+
+  async function startJobByUser(job, { quiet = false } = {}) {
     const jobId = job.id;
-    const jobName = job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
+    const jobName = getJobDisplayName(job);
     const mySeq = ++actionSeq;
     pendingActions.set(jobId, { mode: 'starting', seq: mySeq });
     jobsMutationEpoch += 1;
@@ -1211,16 +1466,20 @@
           target.status = statusStr;
         }
         if (statusStr === 'running') {
-          showMsg(`${jobName}: 시작했습니다.`, false);
+          if (!quiet) showMsg(`${jobName}: 시작했습니다.`, false);
+          return 'running';
         }
       }
+      return 'cancelled';
     } catch (err) {
       const cur = pendingActions.get(jobId);
       const isLatest = Boolean(cur && cur.seq === mySeq);
       if (isLatest) {
         pendingActions.delete(jobId);
-        showMsg(`${jobName}: 시작 실패: ${formatKafkaError(err.message)}`, true);
+        if (!quiet) showMsg(`${jobName}: 시작 실패: ${formatKafkaError(err.message)}`, true);
+        return 'failed';
       }
+      return 'cancelled';
     } finally {
       jobsMutationEpoch += 1;
       renderAllState();
@@ -1228,9 +1487,9 @@
     }
   }
 
-  async function stopJobByUser(job) {
+  async function stopJobByUser(job, { quiet = false } = {}) {
     const jobId = job.id;
-    const jobName = job.name || autoJobName(job.sourceTopic, job.targetTopic) || job.id;
+    const jobName = getJobDisplayName(job);
     const mySeq = ++actionSeq;
     pendingActions.set(jobId, { mode: 'stopping', seq: mySeq });
     jobsMutationEpoch += 1;
@@ -1249,15 +1508,19 @@
         if (target && statusStr) {
           target.status = statusStr;
         }
-        showMsg(`${jobName}: 중지했습니다.`, false);
+        if (!quiet) showMsg(`${jobName}: 중지했습니다.`, false);
+        return 'stopped';
       }
+      return 'cancelled';
     } catch (err) {
       const cur = pendingActions.get(jobId);
       const isLatest = Boolean(cur && cur.seq === mySeq);
       if (isLatest) {
         pendingActions.delete(jobId);
-        showMsg(`${jobName}: 중지 실패: ${err.message}`, true);
+        if (!quiet) showMsg(`${jobName}: 중지 실패: ${err.message}`, true);
+        return 'failed';
       }
+      return 'cancelled';
     } finally {
       jobsMutationEpoch += 1;
       renderAllState();
@@ -1763,6 +2026,7 @@
     renderJobsList();
     applyViewState();
     updateClusterButtonsAndLock();
+    updateBulkButtons();
   }
 
   function reconcileSelectionAfterFetch() {
@@ -1816,6 +2080,10 @@
   function bindEvents() {
     el('authBtn')?.addEventListener('click', handleToggleAuthPanel);
     el('resetClustersBtn')?.addEventListener('click', handleResetClusters);
+    el('startAllBtn')?.addEventListener('click', handleStartAllClick);
+    el('stopAllBtn')?.addEventListener('click', handleStopAllClick);
+    el('startAllOkBtn')?.addEventListener('click', handleStartAllConfirmOk);
+    el('startAllCancelBtn')?.addEventListener('click', closeStartAllConfirm);
     el('clusterForm')?.addEventListener('submit', (e) => {
       handleSaveClusters(e).catch(() => {});
     });
