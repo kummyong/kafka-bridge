@@ -1,6 +1,8 @@
 jest.mock('kafkajs');
+jest.mock('../groupOffsets', () => ({ commitGroupOffsets: jest.fn() }));
 
 const KafkaBridge = require('../bridge');
+const { commitGroupOffsets } = require('../groupOffsets');
 const {
   __producerInstances,
   __consumerInstances,
@@ -23,6 +25,7 @@ describe('KafkaBridge', () => {
 
   beforeEach(() => {
     __reset();
+    commitGroupOffsets.mockReset().mockResolvedValue(undefined);
     bridge = new KafkaBridge();
   });
 
@@ -77,14 +80,17 @@ describe('KafkaBridge', () => {
     });
     const [admin] = __adminInstances;
     expect(admin.fetchOffsets).toHaveBeenCalledWith({ groupId: 'kafka-bridge-group', topics: ['orders'] });
-    expect(admin.setOffsets).toHaveBeenCalledWith({
-      groupId: 'kafka-bridge-group',
-      topic: 'orders',
-      partitions: [
-        { partition: 0, offset: '100' },
-        { partition: 1, offset: '101' },
-      ],
-    });
+    expect(commitGroupOffsets).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        groupId: 'kafka-bridge-group',
+        topic: 'orders',
+        partitions: [
+          { partition: 0, offset: '100' },
+          { partition: 1, offset: '101' },
+        ],
+      })
+    );
     expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({ topic: 'orders', fromBeginning: true });
   });
 
@@ -96,11 +102,14 @@ describe('KafkaBridge', () => {
 
     await bridge.start(baseConfig);
 
-    expect(__adminInstances[0].setOffsets).toHaveBeenCalledWith({
-      groupId: 'g1',
-      topic: 'orders',
-      partitions: [{ partition: 1, offset: '101' }],
-    });
+    expect(commitGroupOffsets).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        groupId: 'g1',
+        topic: 'orders',
+        partitions: [{ partition: 1, offset: '101' }],
+      })
+    );
     expect(logs.some((l) => l.includes('without a committed offset pinned to latest (p1=101)'))).toBe(true);
   });
 
@@ -113,7 +122,7 @@ describe('KafkaBridge', () => {
     await bridge.start(baseConfig);
 
     const [admin] = __adminInstances;
-    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(commitGroupOffsets).not.toHaveBeenCalled();
     expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
     expect(admin.disconnect).toHaveBeenCalledTimes(1);
     expect(logs.some((l) => l.includes('resume from committed offsets of group "g1"'))).toBe(true);
@@ -131,17 +140,20 @@ describe('KafkaBridge', () => {
 
     const [admin] = __adminInstances;
     expect(admin.fetchTopicOffsets).toHaveBeenCalledWith('orders');
-    expect(admin.setOffsets).toHaveBeenCalledWith({
-      groupId: 'g1',
-      topic: 'orders',
-      partitions: [
-        { partition: 0, offset: expected[0] },
-        { partition: 1, offset: expected[1] },
-      ],
-    });
+    expect(commitGroupOffsets).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        groupId: 'g1',
+        topic: 'orders',
+        partitions: [
+          { partition: 0, offset: expected[0] },
+          { partition: 1, offset: expected[1] },
+        ],
+      })
+    );
     expect(admin.disconnect).toHaveBeenCalledTimes(1);
     // offsets are moved before the consumer joins the group
-    expect(admin.setOffsets.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(commitGroupOffsets.mock.invocationCallOrder[0]).toBeLessThan(
       __consumerInstances[0].connect.mock.invocationCallOrder[0]
     );
     expect(__consumerInstances[0].subscribe).toHaveBeenCalledWith({
@@ -153,22 +165,43 @@ describe('KafkaBridge', () => {
   });
 
   test('start() fails cleanly when moving offsets fails (e.g. group still active)', async () => {
-    const { Kafka } = require('kafkajs');
-    const origAdmin = Kafka.prototype.admin;
-    Kafka.prototype.admin = function admin() {
-      const a = origAdmin.call(this);
-      a.setOffsets.mockRejectedValueOnce(new Error('The consumer group must have no running instances'));
-      return a;
-    };
-    try {
-      await expect(bridge.start(baseConfig, { startFrom: 'latest' })).rejects.toThrow(/no running instances/);
-    } finally {
-      Kafka.prototype.admin = origAdmin;
-    }
+    commitGroupOffsets.mockRejectedValueOnce(new Error('The consumer group must have no running instances'));
+    await expect(bridge.start(baseConfig, { startFrom: 'latest' })).rejects.toThrow(/no running instances/);
     expect(bridge.status).toBe('stopped');
     expect(__adminInstances[0].disconnect).toHaveBeenCalledTimes(1);
     expect(__consumerInstances).toHaveLength(0);
     expect(__producerInstances[0].disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('stop() during start cancels offset commit and finishes cleanly', async () => {
+    let signalReceived;
+    let notifyEntered;
+    const entered = new Promise((resolve) => {
+      notifyEntered = resolve;
+    });
+    commitGroupOffsets.mockImplementationOnce((_kafka, { signal }) => {
+      signalReceived = signal;
+      notifyEntered();
+      return new Promise((_, reject) => {
+        if (signal.aborted) {
+          reject(new Error('Start cancelled by stop request'));
+          return;
+        }
+        signal.addEventListener('abort', () => {
+          reject(new Error('Start cancelled by stop request'));
+        }, { once: true });
+      });
+    });
+
+    const startPromise = bridge.start(baseConfig, { startFrom: 'latest' });
+    await entered;
+    const stopPromise = bridge.stop();
+    await Promise.all([startPromise, stopPromise]);
+
+    expect(signalReceived.aborted).toBe(true);
+    expect(bridge.status).toBe('stopped');
+    expect(bridge.lastError).toBeNull();
+    expect(__consumerInstances).toHaveLength(0);
   });
 
   test('start() rejects an unknown start position', async () => {
@@ -1056,7 +1089,7 @@ describe('KafkaBridge', () => {
     await bridge.start(metricsConfig, { startFrom: 'resume' });
     const admin = __adminInstances[__adminInstances.length - 1];
     expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
-    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(commitGroupOffsets).not.toHaveBeenCalled();
     const m = bridge.getMetrics();
     expect(m.lag).toBe(60);
     expect(m.partitions).toEqual([
@@ -1075,8 +1108,9 @@ describe('KafkaBridge', () => {
     await bridge.start(metricsConfig, { startFrom: 'resume' });
     const admin = __adminInstances[__adminInstances.length - 1];
     expect(admin.fetchTopicOffsets).toHaveBeenCalledTimes(1);
-    expect(admin.setOffsets).toHaveBeenCalledTimes(1);
-    expect(admin.setOffsets).toHaveBeenCalledWith(
+    expect(commitGroupOffsets).toHaveBeenCalledTimes(1);
+    expect(commitGroupOffsets).toHaveBeenCalledWith(
+      expect.anything(),
       expect.objectContaining({
         topic: 'orders',
         partitions: [
@@ -1141,8 +1175,7 @@ describe('KafkaBridge', () => {
     bridge.now = () => 0;
     bridge.sleep = jest.fn().mockResolvedValue(undefined);
     await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 10 });
-    const admin = __adminInstances[__adminInstances.length - 1];
-    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(commitGroupOffsets).not.toHaveBeenCalled();
     expect(bridge.getMetrics().catchUp).toEqual({ active: false, limit: 0 });
     await bridge.stop();
   });
@@ -1157,8 +1190,7 @@ describe('KafkaBridge', () => {
       now += ms;
     });
     await bridge.start(metricsConfig, { startFrom: 'resume', catchUpLimit: 10 });
-    const admin = __adminInstances[__adminInstances.length - 1];
-    expect(admin.setOffsets).not.toHaveBeenCalled();
+    expect(commitGroupOffsets).not.toHaveBeenCalled();
     expect(bridge.getMetrics().catchUp).toEqual({ active: true, limit: 10 });
     const consumer = __consumerInstances[__consumerInstances.length - 1];
     await deliver(consumer, 0, [msg('99', 'k', 'v')]).promise;
@@ -1220,9 +1252,9 @@ describe('KafkaBridge', () => {
     const logs = [];
     bridge.on('log', (line) => logs.push(line));
     await bridge.start(metricsConfig, { startFrom: 'resume' });
-    const admin = __adminInstances[__adminInstances.length - 1];
-    expect(admin.setOffsets).toHaveBeenCalledTimes(1);
-    expect(admin.setOffsets).toHaveBeenCalledWith(
+    expect(commitGroupOffsets).toHaveBeenCalledTimes(1);
+    expect(commitGroupOffsets).toHaveBeenCalledWith(
+      expect.anything(),
       expect.objectContaining({
         topic: 'orders',
         partitions: [

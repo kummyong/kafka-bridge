@@ -1,6 +1,7 @@
 const { Kafka, logLevel } = require('kafkajs');
 const EventEmitter = require('events');
 const BridgeMetrics = require('./metrics');
+const { commitGroupOffsets } = require('./groupOffsets');
 
 const MAX_RECENT_MESSAGES = 20;
 const MAX_PREVIEW_LENGTH = 500;
@@ -73,6 +74,7 @@ class KafkaBridge extends EventEmitter {
     this.recentMessages = [];
     this.startPromise = null;
     this.stopRequested = false;
+    this.startAbort = null;
     this.coordinatorRetryDelayMs = 1000;
     this.metrics = new BridgeMetrics();
     this.now = Date.now;
@@ -153,6 +155,7 @@ class KafkaBridge extends EventEmitter {
     this.metrics.reset();
     this.recentMessages = [];
     this.stopRequested = false;
+    this.startAbort = new AbortController();
     this.catchUpLimit = 0;
     this.catchUpTargets = new Map();
     this.nextSendAt = 0;
@@ -217,14 +220,14 @@ class KafkaBridge extends EventEmitter {
           }
           break;
         } catch (err) {
+          if (this.stopRequested) {
+            this.log('Start cancelled by stop request');
+            return;
+          }
           const errType = [err && err.type, err && err.cause && err.cause.type]
             .find((t) => COORDINATOR_RETRY_TYPES.includes(t));
           if (!errType || attempt === MAX_COORDINATOR_RETRIES) {
             throw err;
-          }
-          if (this.stopRequested) {
-            this.log('Start cancelled by stop request');
-            return;
           }
           this.log(
             `Coordinator not ready (${errType}, attempt ${attempt}/${MAX_COORDINATOR_RETRIES}); retrying in ${this.coordinatorRetryDelayMs}ms`
@@ -326,7 +329,7 @@ class KafkaBridge extends EventEmitter {
       if (startFrom !== 'resume') {
         const targetField = startFrom === 'earliest' ? 'low' : 'high';
         const partitions = offsets.map((o) => ({ partition: o.partition, offset: o[targetField] }));
-        await admin.setOffsets({ groupId, topic, partitions });
+        await commitGroupOffsets(kafka, { groupId, topic, partitions, signal: this.startAbort.signal });
 
         const seeds = offsets.map(({ partition, high, low }) => ({
           partition,
@@ -382,7 +385,7 @@ class KafkaBridge extends EventEmitter {
       });
 
       if (updates.length > 0) {
-        await admin.setOffsets({ groupId, topic, partitions: updates });
+        await commitGroupOffsets(kafka, { groupId, topic, partitions: updates, signal: this.startAbort.signal });
       }
 
       this.metrics.seedPartitions(seeds);
@@ -570,6 +573,9 @@ class KafkaBridge extends EventEmitter {
   async stop() {
     if (this.startPromise) {
       this.stopRequested = true;
+      if (this.startAbort) {
+        this.startAbort.abort();
+      }
       await this.startPromise.catch(() => {});
     }
     if (this.status === 'stopped') return;
