@@ -272,6 +272,16 @@ describe('createApp', () => {
     expect(res.body.messages).toEqual([{ key: 'k', value: 'v', status: 'forwarded' }]);
   });
 
+  test('GET /api/metrics returns the snapshot for the requested window', async () => {
+    const metrics = { snapshot: jest.fn().mockReturnValue({ samples: [] }) };
+    const app = createApp({ bridge: makeFakeBridge(), metrics, configPath });
+    const res = await request(app).get('/api/metrics?minutes=5');
+    expect(res.body).toEqual({ samples: [] });
+    expect(metrics.snapshot).toHaveBeenLastCalledWith(5);
+    await request(app).get('/api/metrics?minutes=abc');
+    expect(metrics.snapshot).toHaveBeenLastCalledWith(undefined);
+  });
+
   test('serves static files from staticDir when provided', async () => {
     const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kafka-bridge-static-'));
     fs.writeFileSync(path.join(staticDir, 'hello.txt'), 'hi there');

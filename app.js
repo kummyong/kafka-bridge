@@ -72,7 +72,7 @@ function basicAuth({ username, password }) {
   };
 }
 
-function createApp({ bridge, configPath, staticDir, auth }) {
+function createApp({ bridge, metrics, configPath, staticDir, auth }) {
   const app = express();
   const logs = [];
 
@@ -162,6 +162,13 @@ function createApp({ bridge, configPath, staticDir, auth }) {
   app.get('/api/messages', (req, res) => {
     res.json({ messages: bridge.getRecentMessages() });
   });
+
+  if (metrics) {
+    app.get('/api/metrics', (req, res) => {
+      const minutes = Number(req.query.minutes);
+      res.json(metrics.snapshot(minutes > 0 ? minutes : undefined));
+    });
+  }
 
   return app;
 }

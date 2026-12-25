@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kafka Bridge 대시보드</title>
+<style>
+  :root {
+    --ink: #1a1a1a; --ink-2: #666; --line: #e0e0e0; --grid: #e7e7e7; --axis: #c2c2c2;
+    --series: #257de0; --critical: #dc3c3d;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; margin: 0; padding: 24px; color: var(--ink); }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0; }
+  nav { display: flex; gap: 16px; margin: 8px 0 20px; font-size: 13px; }
+  nav a { color: var(--ink-2); text-decoration: none; padding: 4px 0; border-bottom: 2px solid transparent; }
+  nav a:hover { color: var(--ink); }
+  nav a[aria-current] { color: var(--ink); font-weight: 600; border-color: #2563eb; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 16px; font-size: 13px; }
+  .bar .ranges { margin-left: auto; display: flex; gap: 4px; }
+  .ranges button { padding: 6px 12px; font-size: 13px; border: 1px solid var(--line); border-radius: 4px; background: #fff; color: var(--ink-2); cursor: pointer; }
+  .ranges button[aria-pressed="true"] { border-color: #2563eb; color: var(--ink); font-weight: 600; }
+  #statusBadge { font-size: 12px; padding: 4px 10px; border-radius: 12px; font-weight: 600; }
+  .st-stopped { background: #eee; color: #555; }
+  .st-running { background: #dcfce7; color: #166534; }
+  .st-starting, .st-stopping { background: #fef9c3; color: #854d0e; }
+  .st-error { background: #fee2e2; color: #991b1b; }
+  #route { overflow-wrap: anywhere; }
+  .notice { background: #fee2e2; color: #991b1b; border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 16px; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+  #content.stale { opacity: 0.5; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 0; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .tile .label, .desc { font-size: 12px; color: var(--ink-2); }
+  .tile .value { font-size: 26px; font-weight: 600; margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .wide { grid-column: 1 / -1; }
+  @media (max-width: 760px) { body { padding: 16px; } .grid { grid-template-columns: minmax(0, 1fr); } }
+  .plot { position: relative; height: 190px; margin-top: 10px; }
+  .plot svg { display: block; width: 100%; height: 100%; }
+  .plot svg:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+  .plot text { font-size: 11px; fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+  .plot .empty { position: absolute; inset: 0; display: grid; place-items: center; font-size: 13px; color: var(--ink-2); }
+  .tip { position: absolute; top: 0; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 2px 8px rgba(0,0,0,.12); padding: 6px 10px; font-size: 12px; white-space: nowrap; color: var(--ink-2); }
+  .tip strong { display: block; font-size: 14px; color: var(--ink); }
+  .scroll { max-height: 260px; overflow: auto; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid #eee; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #555; font-weight: 600; position: sticky; top: 0; background: #fff; }
+  #events { list-style: none; margin: 10px 0 0; padding: 0; font-size: 12px; max-height: 260px; overflow: auto; }
+  #events li { padding: 6px 0; border-bottom: 1px solid #eee; overflow-wrap: anywhere; }
+  #events time { color: var(--ink-2); margin-right: 8px; font-variant-numeric: tabular-nums; }
+  #events .err { color: #991b1b; }
+  summary { cursor: pointer; font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>Kafka Bridge</h1>
+  <nav><a href="dashboard.html" aria-current="page">대시보드</a><a href="./">설정</a></nav>
+
+  <div class="bar">
+    <span id="statusBadge" class="st-stopped">–</span>
+    <span id="route"></span>
+    <div class="ranges" role="group" aria-label="조회 기간">
+      <button data-minutes="5">5분</button>
+      <button data-minutes="15">15분</button>
+      <button data-minutes="60">1시간</button>
+    </div>
+  </div>
+  <div id="offline" class="notice" role="status" hidden></div>
+  <div id="lastError" class="notice" hidden></div>
+
+  <div id="content">
+    <div class="tiles">
+      <div class="card tile"><div class="label">현재 처리량 (건/초)</div><div class="value" id="t-rate">–</div></div>
+      <div class="card tile"><div class="label">남은 메시지 (lag)</div><div class="value" id="t-lag">–</div></div>
+      <div class="card tile"><div class="label">시작 후 전달</div><div class="value" id="t-produced">–</div></div>
+      <div class="card tile"><div class="label">시작 후 전송 실패</div><div class="value" id="t-errors">–</div></div>
+      <div class="card tile"><div class="label">가동 시간</div><div class="value" id="t-uptime">–</div></div>
+    </div>
+
+    <div class="grid">
+      <div class="card wide"><h2>처리량</h2><div class="desc">타겟으로 전달한 메시지, 건/초</div><div class="plot" id="c-rate"></div></div>
+      <div class="card"><h2>남은 메시지 (lag)</h2><div class="desc">소스에 쌓였지만 아직 전달하지 않은 메시지, 건</div><div class="plot" id="c-lag"></div></div>
+      <div class="card"><h2>전송 실패</h2><div class="desc">타겟 전송에 실패한 메시지, 건 (재시도 포함)</div><div class="plot" id="c-errors"></div></div>
+      <div class="card">
+        <h2>파티션별 lag</h2>
+        <div class="desc" id="partNote"></div>
+        <div class="scroll"><table><thead><tr><th>파티션</th><th>커밋 오프셋</th><th>끝 오프셋</th><th>lag</th></tr></thead><tbody id="partBody"></tbody></table></div>
+      </div>
+      <div class="card"><h2>최근 이벤트</h2><ul id="events"></ul></div>
+    </div>
+
+    <details class="card" id="tableView">
+      <summary>차트 데이터를 표로 보기</summary>
+      <div class="scroll"><table><thead><tr><th>시각</th><th>처리량 (건/초)</th><th>lag</th><th>전송 실패</th></tr></thead><tbody id="sampleBody"></tbody></table></div>
+    </details>
+  </div>
+
+  <script src="dashboard.js"></script>
+</body>
+</html>

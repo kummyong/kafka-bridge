@@ -20,7 +20,8 @@
     "testEnvironment": "node",
     "collectCoverageFrom": [
       "bridge.js",
-      "app.js"
+      "app.js",
+      "metrics.js"
     ],
     "coverageThreshold": {
       "global": {

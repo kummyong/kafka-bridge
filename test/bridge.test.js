@@ -543,4 +543,34 @@ describe('KafkaBridge', () => {
 
     expect(bridge.status).toBe('stopped');
   });
+
+  describe('fetchLag', () => {
+    test('is end minus committed, ignores expired messages, and leaves unknown partitions null', async () => {
+      __setTopicPartitions('orders', 4);
+      // Mock topic: partition i has low = i and high = 100 + i.
+      __setCommittedOffsets('orders', { 0: '90', 1: '0', 2: '102' });
+      await bridge.start(baseConfig);
+      const lag = await bridge.fetchLag();
+      expect(lag).toEqual([
+        { partition: 0, committed: '90', end: '100', lag: 10 },
+        { partition: 1, committed: '0', end: '101', lag: 100 },
+        { partition: 2, committed: '102', end: '102', lag: 0 },
+        { partition: 3, committed: null, end: '103', lag: null },
+      ]);
+      const admin = __adminInstances[__adminInstances.length - 1];
+      expect(admin.fetchOffsets).toHaveBeenCalledWith({ groupId: 'g1', topics: ['orders'] });
+      expect(admin.disconnect).toHaveBeenCalledTimes(1);
+    });
+
+    test('closes its connection on failure and does not affect the bridge', async () => {
+      await bridge.start(baseConfig);
+      const admin = bridge.sourceKafka.admin();
+      admin.fetchTopicOffsets.mockRejectedValue(new Error('timeout'));
+      admin.disconnect.mockRejectedValue(new Error('already closed'));
+      bridge.sourceKafka.admin = () => admin;
+      await expect(bridge.fetchLag()).rejects.toThrow('timeout');
+      expect(admin.disconnect).toHaveBeenCalledTimes(1);
+      expect(bridge.getStatus()).toMatchObject({ status: 'running', lastError: null });
+    });
+  });
 });

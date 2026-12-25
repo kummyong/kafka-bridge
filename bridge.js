@@ -61,6 +61,8 @@ class KafkaBridge extends EventEmitter {
     this.lastError = null;
     this.consumer = null;
     this.producer = null;
+    this.sourceKafka = null;
+    this.route = null; // what the current (or last) run connects: { source, target, groupId }
     this.recentMessages = [];
     this.startPromise = null;
     this.stopRequested = false;
@@ -126,6 +128,8 @@ class KafkaBridge extends EventEmitter {
       }
       const sourceKafka = new Kafka(buildKafkaConfig(source));
       const targetKafka = new Kafka(buildKafkaConfig(target));
+      this.sourceKafka = sourceKafka;
+      this.route = { source: source.topic, target: target.topic, groupId };
 
       this.producer = targetKafka.producer();
       await this.producer.connect();
@@ -215,6 +219,35 @@ class KafkaBridge extends EventEmitter {
       );
     } finally {
       await admin.disconnect();
+    }
+  }
+
+  /**
+   * How far the group's committed offsets are behind the end of the source topic.
+   * Uses its own short-lived admin connection so a failure never touches forwarding.
+   */
+  async fetchLag() {
+    const { source: topic, groupId } = this.route;
+    const admin = this.sourceKafka.admin();
+    try {
+      await admin.connect();
+      const [ends, [committed]] = await Promise.all([
+        admin.fetchTopicOffsets(topic),
+        admin.fetchOffsets({ groupId, topics: [topic] }),
+      ]);
+      const committedBy = new Map(committed.partitions.map((p) => [p.partition, p.offset]));
+      return ends
+        .map(({ partition, high, low }) => {
+          const offset = committedBy.get(partition);
+          if (offset === undefined || offset === '-1') return { partition, committed: null, end: high, lag: null };
+          // Messages already removed by retention can no longer be forwarded, so don't count them.
+          const from = BigInt(offset) > BigInt(low) ? BigInt(offset) : BigInt(low);
+          const lag = Math.max(0, Number(BigInt(high) - from));
+          return { partition, committed: offset, end: high, lag };
+        })
+        .sort((a, b) => a.partition - b.partition);
+    } finally {
+      await admin.disconnect().catch(() => {});
     }
   }
 

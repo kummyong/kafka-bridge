@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const KafkaBridge = require('./bridge');
+const MetricsCollector = require('./metrics');
 const { createApp } = require('./app');
 
 const PORT = process.env.PORT || 3000;
@@ -15,8 +16,12 @@ const authEnabled = !!(auth.username && auth.password);
 const bridge = new KafkaBridge();
 bridge.on('log', (line) => console.log(line));
 
+const metrics = new MetricsCollector(bridge);
+metrics.start();
+
 const app = createApp({
   bridge,
+  metrics,
   configPath: CONFIG_PATH,
   staticDir: path.join(__dirname, 'public'),
   auth: authEnabled ? auth : undefined,
